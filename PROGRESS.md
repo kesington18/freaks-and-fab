@@ -5,6 +5,7 @@
 - [ ] **Slice 3:** Owner Real-Time Dashboard (Live Transfers, Blind Shift Variance Reports, Inventory & Customer CRM)
 
 ## Slice 1 notes
+- Database configuration requires `DATABASE_URL`; the repository `.env` takes precedence over process environment variables when both define it.
 - API is mounted under `/api/v1`: `POST /pos/scan-pack`, `POST /pos/orders/sync`, `POST /pos/qr-batches`, `GET /pos/qr-batches/{id}/pdf`, `POST /shifts/open`, `POST /shifts/blind-close`, `POST /webhooks/moniepoint`.
 - Auth is header based (`X-User-Id` + `X-User-Pin`, 5-failure lockout) until a session/token layer is added.
 - Pack accountability at blind close: expected packs = count of `PRINTED` packs; `RESERVED` packs are treated as already out of the shop.
