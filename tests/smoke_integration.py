@@ -6,6 +6,7 @@
 import asyncio
 import json
 import os
+from urllib.parse import unquote
 import uuid
 from datetime import datetime, timedelta, timezone
 
@@ -26,21 +27,29 @@ from app.security import compute_hmac_sha512, hash_pin  # noqa: E402
 from app.services import moniepoint_reconciler as rec  # noqa: E402
 
 FAKE_CREDITS: list[dict] = []
+KNOWN: dict[str, dict] = {}  # every credit Monnify "knows", for the transaction-status endpoint
 
 
 def fake_provider(request: httpx.Request) -> httpx.Response:
     if request.url.path.endswith("/auth/login"):
         return httpx.Response(200, json={"requestSuccessful": True, "responseBody": {"accessToken": "t", "expiresIn": 600}})
+    if "/api/v2/transactions/" in request.url.raw_path.decode():
+        ref = unquote(request.url.raw_path.decode().rsplit("/", 1)[-1])
+        if ref in KNOWN:
+            return httpx.Response(200, json={"requestSuccessful": True, "responseBody": KNOWN[ref]})
+        return httpx.Response(404, json={"requestSuccessful": False, "responseMessage": "not found"})
     return httpx.Response(200, json={"requestSuccessful": True, "responseBody": {"content": FAKE_CREDITS, "totalPages": 1}})
 
 
 def credit(ref: str, naira: float, when: datetime, name: str, session: str) -> dict:
-    return {
+    data = {
         "transactionReference": ref, "amountPaid": naira, "paymentStatus": "PAID", "currency": "NGN",
         "paidOn": when.astimezone(timezone(timedelta(hours=1))).strftime("%Y-%m-%d %H:%M:%S.0"),
         "destinationAccountInformation": {"accountNumber": "5500000001"},
         "paymentSourceInformation": [{"accountName": name, "bankCode": "058", "sessionId": session, "amountPaid": naira}],
     }
+    KNOWN[ref] = data
+    return data
 
 
 async def main() -> None:
@@ -180,6 +189,35 @@ async def main() -> None:
             statuses = (await db.execute(select(m.QRPack.status).where(m.QRPack.code.in_(codes[1:5])))).scalars().all()
             assert all(s is m.QRPackStatus.SOLD for s in statuses), statuses
         print("ok  webhook: HMAC, dup, unmatched, completes pending, late credit resolves discrepancy")
+
+        # hardening: unsigned webhook rejected by default
+        from app.config import get_settings  # noqa: E402
+
+        forged = {"eventType": "SUCCESSFUL_TRANSACTION", "eventData": credit("MNFY|9", 1500, now, "KEMI ADEWALE", "090405261215102355555555555555")}
+        raw_forged = json.dumps(forged).encode()
+        assert (await c.post("/webhooks/moniepoint", content=raw_forged)).status_code == 401
+        # sandbox-only unsigned mode: accepted only when Monnify itself confirms the transaction
+        os.environ["MONIEPOINT_ALLOW_UNSIGNED_WEBHOOKS"] = "true"; get_settings.cache_clear()
+        w = await c.post("/webhooks/moniepoint", content=raw_forged)
+        assert w.status_code == 200 and w.json()["status"] in {"unmatched", "completed", "duplicate"}, w.text
+        fake = {"eventType": "SUCCESSFUL_TRANSACTION", "eventData": credit("MNFY|FAKE", 1500, now, "KEMI ADEWALE", "1")}
+        KNOWN.pop("MNFY|FAKE")  # Monnify has never heard of this reference
+        w = await c.post("/webhooks/moniepoint", content=json.dumps(fake).encode())
+        assert w.json() == {"status": "ignored", "reason": "verification_failed"}, w.text
+        os.environ.pop("MONIEPOINT_ALLOW_UNSIGNED_WEBHOOKS"); get_settings.cache_clear()
+        # signed but amount differs from Monnify's record -> not trusted
+        lying = credit("MNFY|LIE", 1500, now, "KEMI ADEWALE", "1")
+        KNOWN["MNFY|LIE"] = {**lying, "amountPaid": 15.0}
+        raw_lie = json.dumps({"eventType": "SUCCESSFUL_TRANSACTION", "eventData": lying}).encode()
+        w = await c.post("/webhooks/moniepoint", content=raw_lie, headers={"monnify-signature": compute_hmac_sha512(raw_lie, "whsec")})
+        assert w.json() == {"status": "ignored", "reason": "verification_failed"}, w.text
+        # IP allow-list
+        os.environ["WEBHOOK_ALLOWED_IPS"] = "10.9.9.9"; get_settings.cache_clear()
+        assert (await c.post("/webhooks/moniepoint", content=raw_lie, headers={"monnify-signature": compute_hmac_sha512(raw_lie, "whsec")})).status_code == 403
+        os.environ["WEBHOOK_ALLOWED_IPS"] = "127.0.0.1"; get_settings.cache_clear()
+        assert (await c.post("/webhooks/moniepoint", content=raw_lie, headers={"monnify-signature": compute_hmac_sha512(raw_lie, "whsec")})).status_code == 200
+        os.environ.pop("WEBHOOK_ALLOWED_IPS"); get_settings.cache_clear()
+        print("ok  webhook hardening: unsigned refused, sandbox-unsigned needs API confirmation, mismatched amount refused, IP allow-list")
 
         # offline pack conflict: Bola tries to sell a pack Ada already sold
         conflict = {"orders": [order("evt-conf-0001", [codes[1]], "CASH")]}

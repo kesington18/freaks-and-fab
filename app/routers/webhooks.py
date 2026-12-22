@@ -7,13 +7,16 @@ from typing import Any
 from fastapi import APIRouter, HTTPException, Request, status
 from fastapi.responses import JSONResponse
 
-from app.config import get_settings
+from app.config import Settings, get_settings
 from app.deps import DbSession
 from app.models import AuditAction, AuditSeverity
 from app.security import verify_hmac_sha512
 from app.services.audit import write_audit
 from app.services.moniepoint_reconciler import (
     SETTLED_STATUSES,
+    ReconcilerUnavailable,
+    belongs_to_shop_account,
+    get_moniepoint_client,
     parse_provider_transaction,
     process_webhook_transaction,
 )
@@ -29,6 +32,20 @@ def _ack(state: str, **extra: Any) -> JSONResponse:
     return JSONResponse({"status": state, **extra}, status_code=status.HTTP_200_OK)
 
 
+def _source_ip(request: Request, settings: Settings) -> str | None:
+    if settings.webhook_trust_forwarded_for:
+        forwarded = request.headers.get("x-forwarded-for", "")
+        if forwarded:
+            return forwarded.split(",")[-1].strip()  # last hop = appended by our own proxy
+    return request.client.host if request.client else None
+
+
+def _check_source_ip(request: Request, settings: Settings) -> None:
+    allowed = {ip.strip() for ip in settings.webhook_allowed_ips.split(",") if ip.strip()}
+    if allowed and _source_ip(request, settings) not in allowed:
+        raise HTTPException(status.HTTP_403_FORBIDDEN, detail="Source IP not allowed")
+
+
 @router.post("/moniepoint")
 async def moniepoint_webhook(request: Request, db: DbSession) -> JSONResponse:
     settings = get_settings()
@@ -37,10 +54,19 @@ async def moniepoint_webhook(request: Request, db: DbSession) -> JSONResponse:
         # Fail closed: never accept unsigned money events because of a missing secret.
         raise HTTPException(status.HTTP_503_SERVICE_UNAVAILABLE, detail="Webhook secret not configured")
 
+    _check_source_ip(request, settings)
+
     raw_body = await request.body()  # signature is over the exact bytes received
     signature = next((request.headers[h] for h in SIGNATURE_HEADERS if h in request.headers), "")
-    if not verify_hmac_sha512(raw_body, signature, secret):
-        raise HTTPException(status.HTTP_401_UNAUTHORIZED, detail="Invalid signature")
+    if signature:
+        if not verify_hmac_sha512(raw_body, signature, secret):
+            raise HTTPException(status.HTTP_401_UNAUTHORIZED, detail="Invalid signature")
+    else:
+        # Unsigned notifications are tolerated ONLY in the sandbox, and only because every one of them is
+        # re-verified with Monnify's API below (a forged body cannot pass that check).
+        sandbox = "sandbox" in settings.moniepoint_base_url.lower()
+        if not (settings.moniepoint_allow_unsigned_webhooks and sandbox and settings.moniepoint_verify_with_api):
+            raise HTTPException(status.HTTP_401_UNAUTHORIZED, detail="Invalid signature")
 
     try:
         payload = json.loads(raw_body)
@@ -62,18 +88,56 @@ async def moniepoint_webhook(request: Request, db: DbSession) -> JSONResponse:
     if txn.currency != "NGN":
         return _ack("ignored", reason="currency")
 
-    expected_account = settings.moniepoint_virtual_account_number
-    if expected_account and txn.destination_account and txn.destination_account != expected_account:
+    if not belongs_to_shop_account(
+        txn,
+        account_number=settings.moniepoint_virtual_account_number or None,
+        account_reference=settings.moniepoint_account_reference or None,
+    ):
         await write_audit(
             db,
             action=AuditAction.WEBHOOK_UNMATCHED,
             severity=AuditSeverity.WARNING,
             entity_type="PaymentReference",
             entity_id=txn.reference,
-            details={"reason": "different destination account", "destination": txn.destination_account},
+            details={
+                "reason": "not the shop reserved account",
+                "destination": txn.destination_account,
+                "product_type": txn.product_type,
+                "product_reference": txn.product_reference,
+            },
         )
         await db.commit()
         return _ack("ignored", reason="destination_account")
+
+    if settings.moniepoint_verify_with_api:
+        try:
+            verified = await get_moniepoint_client().get_transaction(txn.reference)
+        except ReconcilerUnavailable as exc:
+            logger.warning("webhook %s: could not verify with Monnify: %s", txn.reference, exc)
+            # Non-2xx makes Monnify retry the notification later; nothing has been settled.
+            raise HTTPException(status.HTTP_503_SERVICE_UNAVAILABLE, detail="Verification unavailable") from None
+        if (
+            verified is None
+            or verified.reference != txn.reference
+            or verified.status not in SETTLED_STATUSES
+            or verified.currency != "NGN"
+            or verified.amount_kobo != txn.amount_kobo
+        ):
+            await write_audit(
+                db,
+                action=AuditAction.WEBHOOK_UNMATCHED,
+                severity=AuditSeverity.HIGH,
+                entity_type="PaymentReference",
+                entity_id=txn.reference,
+                details={
+                    "reason": "webhook not confirmed by Monnify transaction status",
+                    "webhook_amount_kobo": txn.amount_kobo,
+                    "verified_status": verified.status if verified else None,
+                    "verified_amount_kobo": verified.amount_kobo if verified else None,
+                },
+            )
+            await db.commit()
+            return _ack("ignored", reason="verification_failed")
 
     outcome = await process_webhook_transaction(db, txn)
     return _ack(outcome.status.value.lower(), order_id=str(outcome.order_id) if outcome.order_id else None)

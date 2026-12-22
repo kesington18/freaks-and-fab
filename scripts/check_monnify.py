@@ -1,3 +1,5 @@
+"""Connectivity check against Monnify (prints no secrets).   python -m scripts.check_monnify"""
+
 import asyncio
 
 import httpx

@@ -20,6 +20,7 @@ import logging
 import re
 import time
 import uuid
+from urllib.parse import quote
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
@@ -91,6 +92,8 @@ class ProviderTransaction:
     sender_bank_code: str | None
     session_id: str | None
     raw: Mapping[str, Any]
+    product_type: str | None = None  # e.g. RESERVED_ACCOUNT
+    product_reference: str | None = None  # the reserved account's accountReference
 
 
 def naira_to_kobo(value: Any) -> int:
@@ -150,10 +153,19 @@ def parse_provider_transaction(data: Mapping[str, Any]) -> ProviderTransaction:
     if reference is None:
         raise ValueError("missing transactionReference")
 
+    # The sender block has different names per API: webhooks use `paymentSourceInformation` (with a
+    # NIP `sessionId`); the transaction-status / list APIs use `accountPayments` / `accountDetails`
+    # (sender name, masked account number, bank code, but no session id).
     sources = data.get("paymentSourceInformation")
     if isinstance(sources, Mapping):
         sources = [sources]
     first: Mapping[str, Any] = next((s for s in (sources or []) if isinstance(s, Mapping)), {})
+    if not first:
+        payments = data.get("accountPayments")
+        first = next((p for p in (payments or []) if isinstance(p, Mapping)), {})
+    if not first and isinstance(data.get("accountDetails"), Mapping):
+        first = data["accountDetails"]
+    product = data.get("product")
 
     amount_raw = data.get("amountPaid", first.get("amountPaid"))
     paid_raw = data.get("paidOn") or data.get("completedOn") or data.get("createdOn")
@@ -172,7 +184,23 @@ def parse_provider_transaction(data: Mapping[str, Any]) -> ProviderTransaction:
         sender_bank_code=_clean(first.get("bankCode")),
         session_id=_clean(first.get("sessionId")),
         raw=dict(data),
+        product_type=_clean(product.get("type")) if isinstance(product, Mapping) else None,
+        product_reference=_clean(product.get("reference")) if isinstance(product, Mapping) else None,
     )
+
+
+def belongs_to_shop_account(
+    txn: ProviderTransaction, *, account_number: str | None, account_reference: str | None
+) -> bool:
+    """False for credits that demonstrably belong to something else (cards, other reserved accounts).
+    Fields a payload does not carry are not held against it."""
+    if txn.product_type and txn.product_type.upper() != "RESERVED_ACCOUNT":
+        return False
+    if account_reference and txn.product_reference and txn.product_reference != account_reference:
+        return False
+    if account_number and txn.destination_account and txn.destination_account != account_number:
+        return False
+    return True
 
 
 # --------------------------------------------------------------------------- matching (pure)
@@ -232,6 +260,7 @@ def rank_offline_candidates(
     claimed_references: set[str],
     settings: Settings,
     account_number: str | None = None,
+    account_reference: str | None = None,
 ) -> list[tuple[ProviderTransaction, OfflineMatch]]:
     """Filter + rank provider credits for one offline order (best first)."""
     window = timedelta(minutes=settings.reconcile_window_minutes)
@@ -241,7 +270,7 @@ def rank_offline_candidates(
             continue
         if txn.status not in SETTLED_STATUSES or txn.currency != "NGN" or txn.amount_kobo != amount_kobo:
             continue
-        if account_number and txn.destination_account and txn.destination_account != account_number:
+        if not belongs_to_shop_account(txn, account_number=account_number, account_reference=account_reference):
             continue
         if abs(txn.paid_at - created_at) > window:
             continue
@@ -293,12 +322,14 @@ class MoniepointClient:
             self._token_expiry = time.monotonic() + expires_in
             return self._token
 
-    async def _get_json(self, params: Mapping[str, Any]) -> Mapping[str, Any]:
+    async def _get_json(
+        self, path: str, params: Mapping[str, Any] | None = None, *, allow_404: bool = False
+    ) -> Mapping[str, Any]:
         for attempt in (1, 2):
             token = await self._ensure_token(force=attempt == 2)
             try:
                 resp = await self._http.get(
-                    self._settings.moniepoint_query_path,
+                    path,
                     params=params,
                     headers={"Authorization": f"Bearer {token}"},
                 )
@@ -306,6 +337,8 @@ class MoniepointClient:
                 raise ReconcilerUnavailable(f"query failed: {exc!r}") from exc
             if resp.status_code == 401 and attempt == 1:
                 continue
+            if resp.status_code == 404 and allow_404:
+                return {}
             if resp.status_code >= 400:
                 raise ReconcilerUnavailable(f"query returned HTTP {resp.status_code}")
             try:
@@ -331,23 +364,37 @@ class MoniepointClient:
                 return [rb], None
         return [], None
 
-    async def query_credits(
-        self, *, account_number: str, start: datetime, end: datetime
-    ) -> list[ProviderTransaction]:
-        """All credits on `account_number` between `start` and `end` (paged). The window is also
-        re-checked locally, so provider-side filtering quirks cannot widen the match."""
+    async def get_transaction(self, reference: str) -> ProviderTransaction | None:
+        """Authoritative status of one transaction (Monnify "Get Transaction Status"). None when the
+        provider does not know the reference or it has no settled payment details yet."""
+        path = self._settings.moniepoint_transaction_path.format(reference=quote(reference, safe=""))
+        body = await self._get_json(path, allow_404=True)
+        rb = body.get("responseBody")
+        if not isinstance(rb, Mapping) or not rb:
+            return None
+        try:
+            return parse_provider_transaction(rb)
+        except (ValueError, TypeError):
+            return None
+
+    async def query_credits(self, *, start: datetime, end: datetime) -> list[ProviderTransaction]:
+        """Settled collection transactions between `start` and `end` (paged; `from`/`to` are Unix ms).
+        The window, amount, status and account are all re-checked locally by the caller, so provider-side
+        filtering quirks cannot widen a match."""
         s = self._settings
         results: list[ProviderTransaction] = []
         for page in range(s.moniepoint_query_max_pages):
             params = {
-                "accountNumber": account_number,
                 "from": int(start.timestamp() * 1000),
                 "to": int(end.timestamp() * 1000),
+                "paymentStatus": "PAID",
                 "page": page,
                 "size": s.moniepoint_query_page_size,
             }
-            items, total_pages = self._extract_items(await self._get_json(params))
+            items, total_pages = self._extract_items(await self._get_json(s.moniepoint_query_path, params))
             for raw in items:
+                if str(raw.get("paymentStatus", "")).upper() not in SETTLED_STATUSES:
+                    continue
                 try:
                     results.append(parse_provider_transaction(raw))
                 except (ValueError, TypeError) as exc:
@@ -500,9 +547,7 @@ async def reconcile_offline_order(
     client = client or get_moniepoint_client()
 
     try:
-        candidates = await client.query_credits(
-            account_number=account, start=created_at - window, end=created_at + window
-        )
+        candidates = await client.query_credits(start=created_at - window, end=created_at + window)
     except ReconcilerUnavailable as exc:
         logger.warning("reconcile %s: provider unavailable: %s", order_id, exc)
         await _bump_retry(db, order_id, now)
@@ -529,6 +574,7 @@ async def reconcile_offline_order(
         claimed_references=claimed_refs,
         settings=settings,
         account_number=account or None,
+        account_reference=settings.moniepoint_account_reference or None,
     )
     for txn, _match in ranked:
         if await _claim_with_payment(db, order_id, txn, VerificationSource.RECONCILED_POLL, now=now):

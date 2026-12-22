@@ -11,6 +11,7 @@ from app.config import get_settings
 from app.models import Base
 from app.security import compute_hmac_sha512, hash_pin, normalize_ng_phone, verify_hmac_sha512, verify_pin
 from app.services.moniepoint_reconciler import (
+    belongs_to_shop_account,
     naira_to_kobo,
     name_overlap_score,
     parse_provider_datetime,
@@ -142,3 +143,31 @@ def test_schema_compiles_for_postgres() -> None:
         "users", "shift_sessions", "menu_items", "inventory_items", "qr_batches", "qr_packs", "customers",
         "orders", "order_items", "payment_transactions", "expenses", "audit_logs",
     }
+
+
+def test_status_api_shape_falls_back_to_account_payments() -> None:
+    """Transaction-status / list APIs have no paymentSourceInformation: use accountPayments."""
+    data = {
+        "transactionReference": "MNFY|1|2|3",
+        "amountPaid": "100.00",
+        "paidOn": "26/02/2020 09:38:13 AM",
+        "paymentStatus": "PAID",
+        "currency": "NGN",
+        "product": {"type": "RESERVED_ACCOUNT", "reference": "shop-001"},
+        "accountDetails": {"accountName": "X", "accountNumber": "******7503", "bankCode": "000001"},
+        "accountPayments": [{"accountName": "DAMILARE SAMUEL", "accountNumber": "******7503", "bankCode": "000001"}],
+    }
+    t = parse_provider_transaction(data)
+    assert t.sender_name == "DAMILARE SAMUEL" and t.session_id is None
+    assert (t.product_type, t.product_reference, t.amount_kobo) == ("RESERVED_ACCOUNT", "shop-001", 10000)
+
+
+def test_shop_account_filter() -> None:
+    base = _txn("R", 1500, "2026-12-15 10:22:00.0", "A B", "111111222222")
+    mk = lambda **extra: parse_provider_transaction({**base, **extra})  # noqa: E731
+    kw = dict(account_number="5500000001", account_reference="shop-001")
+    assert belongs_to_shop_account(mk(), **kw)  # nothing contradicts -> ok
+    assert belongs_to_shop_account(mk(product={"type": "RESERVED_ACCOUNT", "reference": "shop-001"}), **kw)
+    assert not belongs_to_shop_account(mk(product={"type": "WEB_SDK", "reference": "x"}), **kw)
+    assert not belongs_to_shop_account(mk(product={"type": "RESERVED_ACCOUNT", "reference": "other"}), **kw)
+    assert not belongs_to_shop_account(mk(destinationAccountInformation={"accountNumber": "999"}), **kw)

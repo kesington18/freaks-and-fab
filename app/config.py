@@ -1,21 +1,16 @@
 """Application settings, loaded from environment variables / `.env`."""
 
 from functools import lru_cache
-from pathlib import Path
 
 from pydantic import SecretStr
-from pydantic_settings import BaseSettings, PydanticBaseSettingsSource, SettingsConfigDict
+from pydantic_settings import BaseSettings, SettingsConfigDict
 
 
 class Settings(BaseSettings):
-    model_config = SettingsConfigDict(
-        env_file=Path(__file__).resolve().parents[1] / ".env",
-        env_file_encoding="utf-8",
-        extra="ignore",
-    )
+    model_config = SettingsConfigDict(env_file=".env", env_file_encoding="utf-8", extra="ignore")
 
     # --- Database -----------------------------------------------------------
-    database_url: str
+    database_url: str = "postgresql+asyncpg://postgres:postgres@localhost:5432/freaks_and_fab"
     sql_echo: bool = False
 
     # --- Moniepoint / Monnify ----------------------------------------------
@@ -23,11 +18,25 @@ class Settings(BaseSettings):
     moniepoint_api_key: SecretStr = SecretStr("")
     moniepoint_secret_key: SecretStr = SecretStr("")  # also the webhook HMAC-SHA512 key
     moniepoint_virtual_account_number: str = ""  # the shop's static Reserved Virtual Account
+    moniepoint_account_reference: str = ""  # the `accountReference` used when that account was created
+    moniepoint_transaction_path: str = "/api/v2/transactions/{reference}"  # status by transactionReference
     moniepoint_auth_path: str = "/api/v1/auth/login"
-    moniepoint_query_path: str = "/api/v2/merchant/transactions/query"
+    moniepoint_query_path: str = "/api/v1/transactions/search"  # list/search (time window); the v2 "query" path is a single-reference lookup
     moniepoint_query_page_size: int = 100
     moniepoint_query_max_pages: int = 10
     provider_timezone: str = "Africa/Lagos"  # zone of naive `paidOn` timestamps
+
+    # --- Webhook hardening --------------------------------------------------
+    # Re-fetch every webhook's transaction from Monnify before settling an order (Monnify's own advice).
+    moniepoint_verify_with_api: bool = True
+    # Sandbox notifications may arrive without `monnify-signature`. Only honoured when the base URL is a
+    # sandbox URL AND verify-with-API is on; live mode always requires a valid signature.
+    moniepoint_allow_unsigned_webhooks: bool = False
+    # Comma-separated source IPs allowed to call the webhook (Monnify documents 35.242.133.146).
+    # Empty = no IP check. Behind a proxy/tunnel set webhook_trust_forwarded_for=true (uses the LAST
+    # X-Forwarded-For entry, i.e. assumes exactly one trusted proxy hop).
+    webhook_allowed_ips: str = ""
+    webhook_trust_forwarded_for: bool = False
 
     # --- Reconciliation -----------------------------------------------------
     reconcile_window_minutes: int = 15  # +/- window around order.created_at
@@ -46,17 +55,6 @@ class Settings(BaseSettings):
     bcrypt_rounds: int = 10
     pin_max_failures: int = 5
     pin_lockout_seconds: int = 300
-
-    @classmethod
-    def settings_customise_sources(
-        cls,
-        settings_cls: type[BaseSettings],
-        init_settings: PydanticBaseSettingsSource,
-        env_settings: PydanticBaseSettingsSource,
-        dotenv_settings: PydanticBaseSettingsSource,
-        file_secret_settings: PydanticBaseSettingsSource,
-    ) -> tuple[PydanticBaseSettingsSource, ...]:
-        return init_settings, dotenv_settings, env_settings, file_secret_settings
 
 
 @lru_cache
