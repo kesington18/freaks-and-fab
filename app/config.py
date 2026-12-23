@@ -9,6 +9,17 @@ from pydantic_settings import BaseSettings, SettingsConfigDict
 class Settings(BaseSettings):
     model_config = SettingsConfigDict(env_file=".env", env_file_encoding="utf-8", extra="ignore")
 
+    # --- Environment / hardening ----------------------------------------------
+    environment: str = "development"  # "production" disables /docs and turns on HSTS
+    cors_allowed_origins: str = "http://localhost:5173,http://127.0.0.1:5173"  # comma-separated PWA origins
+    allowed_hosts: str = ""  # comma-separated Host allow-list for production; empty = any
+    max_request_body_bytes: int = 1_048_576
+    session_ttl_hours: int = 12
+
+    # --- Payment gateway switch -----------------------------------------------
+    # False: no poller, webhook answers 503, bank transfers wait for owner-PIN confirmation.
+    payment_gateway_enabled: bool = False
+
     # --- Database -----------------------------------------------------------
     database_url: str = "postgresql+asyncpg://postgres:postgres@localhost:5432/freaks_and_fab"
     sql_echo: bool = False

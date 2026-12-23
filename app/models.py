@@ -79,11 +79,13 @@ class OrderStatus(enum.StrEnum):
     PENDING_SYNC_VERIFICATION = "PENDING_SYNC_VERIFICATION"
     COMPLETED = "COMPLETED"
     UNVERIFIED_DISCREPANCY = "UNVERIFIED_DISCREPANCY"
+    VOIDED = "VOIDED"  # owner-PIN void of an unpaid order (its packs become SPOILED)
 
 
 class VerificationSource(enum.StrEnum):
     WEBHOOK = "WEBHOOK"
     RECONCILED_POLL = "RECONCILED_POLL"
+    MANUAL_OWNER = "MANUAL_OWNER"  # owner confirmed the transfer with their PIN
 
 
 class AuditSeverity(enum.StrEnum):
@@ -106,6 +108,9 @@ class AuditAction(enum.StrEnum):
     DISCREPANCY_RESOLVED = "DISCREPANCY_RESOLVED"
     WEBHOOK_UNMATCHED = "WEBHOOK_UNMATCHED"
     SHIFT_VARIANCE = "SHIFT_VARIANCE"
+    OWNER_PIN_FAILED = "OWNER_PIN_FAILED"
+    TRANSFER_MANUALLY_CONFIRMED = "TRANSFER_MANUALLY_CONFIRMED"
+    LOGIN_LOCKED_OUT = "LOGIN_LOCKED_OUT"
 
 
 def _enum(enum_cls: type[enum.Enum], name: str) -> SAEnum:
@@ -159,6 +164,29 @@ class User(IdMixin, TimestampMixin, Base):
     role: Mapped[UserRole] = mapped_column(_enum(UserRole, "user_role"), default=UserRole.STAFF)
     pin_hash: Mapped[str] = mapped_column(String(255))  # bcrypt of the 4-digit PIN
     is_active: Mapped[bool] = mapped_column(Boolean, default=True, server_default=true())
+    # Login lockout (DB-backed so it survives restarts and works across workers).
+    failed_pin_attempts: Mapped[int] = mapped_column(Integer, default=0, server_default="0")
+    locked_until: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    # Lockout for wrong *owner-PIN* attempts made by this user (spoil / void / confirm).
+    override_failed_attempts: Mapped[int] = mapped_column(Integer, default=0, server_default="0")
+    override_locked_until: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+
+
+class AuthSession(IdMixin, Base):
+    """A login session. Only the SHA-256 of the bearer token is stored."""
+
+    __tablename__ = "auth_sessions"
+    __table_args__ = (Index("ix_auth_sessions_user_active", "user_id", "revoked_at"),)
+
+    user_id: Mapped[uuid.UUID] = mapped_column(ForeignKey("users.id"))
+    token_hash: Mapped[str] = mapped_column(String(64), unique=True)
+    client_label: Mapped[str | None] = mapped_column(String(120))
+    created_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), default=utcnow, server_default=func.now()
+    )
+    expires_at: Mapped[datetime] = mapped_column(DateTime(timezone=True))
+    last_used_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    revoked_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
 
 
 class ShiftSession(IdMixin, TimestampMixin, Base):

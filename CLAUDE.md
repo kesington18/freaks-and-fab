@@ -1,4 +1,4 @@
-﻿# CLAUDE.md — Core Engineering & Implementation Rules (`freaks-and-fab`)
+# CLAUDE.md — Core Engineering & Implementation Rules (`freaks-and-fab`)
 
 ## Role
 You are the Lead Full-Stack Engineer building `freaks-and-fab`, a single-store **Restaurant POS & Anti-Theft Inventory System** (Nigerian NGN context, Moniepoint/Monnify payments, serialized pre-packed takeaway QR tracking).
@@ -31,6 +31,16 @@ You are the Lead Full-Stack Engineer building `freaks-and-fab`, a single-store *
    - **Blind Shift Close:** Staff submit physical cash count and remaining physical pack count before seeing system-calculated expected values.
    - **Owner Override PIN:** Voids, discounts, and marking a QR pack as `SPOILED` require a valid 4-digit Owner PIN and write an immutable row to `AuditLog`.
 5. **Customer Capture (Phase 1):** Checkout includes an optional `customer_phone` field (normalized to E.164 `+234...`), upserting `total_orders`, `total_spent_kobo`, and `last_order_at` in `Customers`.
+
+### Rules added in Slice 1.5 (security hardening, owner approvals, gateway off)
+6. **Authentication & Sessions:** There are no PIN headers on normal requests. `POST /api/v1/auth/login` (`username` + 4-digit `pin`) returns a random bearer token; only its SHA-256 is stored in `auth_sessions`. Tokens expire after `SESSION_TTL_HOURS` and are revoked on `POST /api/v1/auth/logout` and at **blind shift close**. The PWA must never store a PIN, only the token. Wrong PINs lock the account (`users.failed_pin_attempts` / `locked_until`, DB-backed) after `PIN_MAX_FAILURES`; a lockout writes a `LOGIN_LOCKED_OUT` audit row.
+7. **Owner-PIN Actions (step-up, `/api/v1/owner/...`):** every action re-verifies an owner PIN typed at that moment (`services/overrides.verify_owner_override`). A cashier needs the PIN of any active owner; an owner session must re-enter their own PIN. Wrong owner PINs are counted on the acting user (`override_failed_attempts` / `override_locked_until`) and write a HIGH `OWNER_PIN_FAILED` audit row. Every successful action writes an `AuditLog` row with `approved_by_owner_id`.
+   - `POST /owner/packs/{code}/spoil` — only packs that belong to no order (`PRINTED`, or abandoned `RESERVED`) become `SPOILED`.
+   - `POST /owner/orders/{id}/void` — **unpaid** orders only (`PENDING_PAYMENT`, `PENDING_SYNC_VERIFICATION`, `UNVERIFIED_DISCREPANCY`) become `VOIDED`; their packs become `SPOILED` (the lifecycle never moves backwards); a flagged order also rolls back the shift's unverified total. Completed orders need a future refund flow.
+   - `POST /owner/orders/{id}/confirm-transfer` — **owner session required**, plus the owner's PIN. Used when the owner has seen the money in their own bank app. Creates a `PaymentTransaction` with `verification_source="MANUAL_OWNER"`, completes the order and writes a `TRANSFER_MANUALLY_CONFIRMED` audit row.
+   - `GET /owner/pending-transfers` — the owner's inbox of unpaid bank-transfer orders (sender name, session digits, cashier, age, pack codes).
+8. **Payment Gateway Switch:** `PAYMENT_GATEWAY_ENABLED=false` (the default until Monnify is live) means no reconciliation poller, `POST /webhooks/moniepoint` answers 503, and bank-transfer orders stay pending (sync reports `reconcile_outcome="GATEWAY_DISABLED"`) until the owner confirms or voids them. Cash and card are unaffected. Set it to `true` once the gateway is configured; the Monnify code paths stay intact.
+9. **Backend Hardening:** CORS allow-list (`CORS_ALLOWED_ORIGINS`, no cookies), `Cache-Control: no-store` + `nosniff` + `X-Frame-Options: DENY` on every response, `/docs` disabled when `ENVIRONMENT=production`, request-body cap (`MAX_REQUEST_BODY_BYTES`), optional `ALLOWED_HOSTS`, Supabase row-level security enabled on every table. `GET /api/v1/pos/packs/catalog` gives the tablet its offline pack list; offline sale conflicts are settled at sync by the pack row locks.
 
 ## Output Discipline
 - Write complete, strictly typed, production-ready files without placeholders (`# TODO` is forbidden).

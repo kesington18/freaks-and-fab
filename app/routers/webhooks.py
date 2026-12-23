@@ -49,6 +49,8 @@ def _check_source_ip(request: Request, settings: Settings) -> None:
 @router.post("/moniepoint")
 async def moniepoint_webhook(request: Request, db: DbSession) -> JSONResponse:
     settings = get_settings()
+    if not settings.payment_gateway_enabled:
+        raise HTTPException(status.HTTP_503_SERVICE_UNAVAILABLE, detail="Payment gateway disabled")
     secret = settings.moniepoint_secret_key.get_secret_value()
     if not secret:
         # Fail closed: never accept unsigned money events because of a missing secret.

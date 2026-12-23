@@ -9,7 +9,16 @@ from sqlalchemy.schema import CreateIndex, CreateTable
 
 from app.config import get_settings
 from app.models import Base
-from app.security import compute_hmac_sha512, hash_pin, normalize_ng_phone, verify_hmac_sha512, verify_pin
+from app.security import (
+    DUMMY_PIN_HASH,
+    compute_hmac_sha512,
+    generate_session_token,
+    hash_pin,
+    hash_token,
+    normalize_ng_phone,
+    verify_hmac_sha512,
+    verify_pin,
+)
 from app.services.moniepoint_reconciler import (
     belongs_to_shop_account,
     naira_to_kobo,
@@ -141,7 +150,7 @@ def test_schema_compiles_for_postgres() -> None:
     names = {t.name for t in Base.metadata.sorted_tables}
     assert names == {
         "users", "shift_sessions", "menu_items", "inventory_items", "qr_batches", "qr_packs", "customers",
-        "orders", "order_items", "payment_transactions", "expenses", "audit_logs",
+        "orders", "order_items", "payment_transactions", "expenses", "audit_logs", "auth_sessions",
     }
 
 
@@ -171,3 +180,11 @@ def test_shop_account_filter() -> None:
     assert not belongs_to_shop_account(mk(product={"type": "WEB_SDK", "reference": "x"}), **kw)
     assert not belongs_to_shop_account(mk(product={"type": "RESERVED_ACCOUNT", "reference": "other"}), **kw)
     assert not belongs_to_shop_account(mk(destinationAccountInformation={"accountNumber": "999"}), **kw)
+
+
+def test_session_token_helpers() -> None:
+    a, b = generate_session_token(), generate_session_token()
+    assert a != b and len(a) >= 40
+    assert hash_token(a) == hash_token(a) and hash_token(a) != hash_token(b) and len(hash_token(a)) == 64
+    assert a not in hash_token(a)
+    assert not verify_pin("1234", DUMMY_PIN_HASH) and verify_pin("0000", DUMMY_PIN_HASH)

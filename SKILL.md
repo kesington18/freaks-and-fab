@@ -1,4 +1,4 @@
-﻿---
+---
 name: food-pos-builder
 description: Builds and verifies features for freaks-and-fab while enforcing serialized QR pack rules, offline IndexedDB sync, and Moniepoint reconciliation locks.
 ---
@@ -9,3 +9,6 @@ description: Builds and verifies features for freaks-and-fab while enforcing ser
 3. Enforce offline IndexedDB (`Dexie.js`) queueing with `client_event_id` idempotency keys.
 4. Require `offline_sender_name` and `offline_transfer_session_id` for offline bank transfers, reconciling against Moniepoint/Monnify `paymentSourceInformation`.
 5. Update `PROGRESS.md` and project memory after completing any task.
+6. Never reintroduce PIN headers: requests use the bearer token from `/auth/login`; the PWA never stores a PIN.
+7. Every owner-PIN action goes through `verify_owner_override` and writes an `AuditLog` row with `approved_by_owner_id`; never skip the audit row.
+8. With `PAYMENT_GATEWAY_ENABLED=false`, bank transfers are settled only by owner-PIN confirmation; never auto-complete them.

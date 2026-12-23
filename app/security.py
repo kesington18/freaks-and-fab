@@ -4,6 +4,7 @@ import asyncio
 import hashlib
 import hmac
 import re
+import secrets
 
 from passlib.context import CryptContext
 
@@ -23,6 +24,19 @@ def verify_pin(pin: str, pin_hash: str) -> bool:
     if not _PIN_RE.fullmatch(pin):
         return False
     return bool(_pwd.verify(pin, pin_hash))
+
+
+# Verified against when a username does not exist, so unknown users cost the same time as real ones.
+DUMMY_PIN_HASH = hash_pin("0000")
+
+
+def generate_session_token() -> str:
+    return secrets.token_urlsafe(32)
+
+
+def hash_token(token: str) -> str:
+    """Only this SHA-256 is stored; a database leak does not leak usable tokens."""
+    return hashlib.sha256(token.encode("utf-8")).hexdigest()
 
 
 async def verify_pin_async(pin: str, pin_hash: str) -> bool:

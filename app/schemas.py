@@ -6,7 +6,7 @@ from typing import Any, Literal, Self
 
 from pydantic import AwareDatetime, BaseModel, ConfigDict, Field, field_validator, model_validator
 
-from app.models import OrderStatus, PaymentMethod, QRPackStatus
+from app.models import OrderStatus, PaymentMethod, QRPackStatus, UserRole
 
 
 # ------------------------------------------------------------------ scan
@@ -124,3 +124,88 @@ class BlindCloseOut(BaseModel):
 class QRBatchCreateIn(BaseModel):
     menu_item_id: uuid.UUID
     quantity: int = Field(gt=0)
+
+
+# ------------------------------------------------------------------ auth
+class LoginIn(BaseModel):
+    username: str = Field(min_length=1, max_length=64)
+    pin: str = Field(pattern=r"^\d{4}$")
+    device_label: str | None = Field(default=None, max_length=120)
+
+
+class LoginOut(BaseModel):
+    token: str
+    token_type: Literal["bearer"] = "bearer"
+    expires_at: datetime
+    user_id: uuid.UUID
+    username: str
+    full_name: str
+    role: UserRole
+
+
+class MeOut(BaseModel):
+    user_id: uuid.UUID
+    username: str
+    full_name: str
+    role: UserRole
+    session_expires_at: datetime
+
+
+# ------------------------------------------------------------------ owner-PIN actions
+class OwnerPinIn(BaseModel):
+    owner_pin: str = Field(pattern=r"^\d{4}$")
+
+
+class VoidOrderIn(OwnerPinIn):
+    reason: str = Field(min_length=3, max_length=255)
+
+
+class SpoilPackIn(OwnerPinIn):
+    reason: str = Field(min_length=3, max_length=255)
+
+
+class ConfirmTransferIn(OwnerPinIn):
+    note: str | None = Field(default=None, max_length=500)
+
+
+class PendingTransferOut(BaseModel):
+    order_id: uuid.UUID
+    status: OrderStatus
+    total_amount_kobo: int
+    staff_id: uuid.UUID
+    staff_name: str
+    is_offline: bool
+    offline_sender_name: str | None
+    offline_transfer_session_id: str | None
+    created_at: datetime
+    age_minutes: int
+    pack_codes: list[str]
+
+
+class PendingTransfersOut(BaseModel):
+    generated_at: datetime
+    count: int
+    total_kobo: int
+    transfers: list[PendingTransferOut]
+
+
+class OverrideResult(BaseModel):
+    ok: bool = True
+    order_id: uuid.UUID | None = None
+    pack_code: str | None = None
+    status: str
+    approved_by_owner_id: uuid.UUID
+
+
+# ------------------------------------------------------------------ offline catalogue
+class CatalogPack(BaseModel):
+    code: str
+    menu_item_id: uuid.UUID
+    menu_item_name: str
+    price_kobo: int
+
+
+class CatalogOut(BaseModel):
+    generated_at: datetime
+    truncated: bool
+    packs: list[CatalogPack]

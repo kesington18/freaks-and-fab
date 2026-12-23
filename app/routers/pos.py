@@ -7,7 +7,7 @@ from datetime import datetime, timedelta
 from fastapi import APIRouter, HTTPException, Response, status
 from fastapi.concurrency import run_in_threadpool
 from pydantic import ValidationError
-from sqlalchemy import func, or_, select
+from sqlalchemy import func, or_, select, update
 from sqlalchemy.exc import IntegrityError
 
 from app.config import get_settings
@@ -15,6 +15,7 @@ from app.deps import CurrentUser, DbSession, OwnerUser
 from app.models import (
     AuditAction,
     AuditSeverity,
+    AuthSession,
     Expense,
     MenuItem,
     Order,
@@ -30,6 +31,8 @@ from app.models import (
 from app.schemas import (
     BlindCloseIn,
     BlindCloseOut,
+    CatalogOut,
+    CatalogPack,
     OrderSyncBatchIn,
     OrderSyncBatchOut,
     OrderSyncIn,
@@ -172,6 +175,13 @@ async def blind_close(body: BlindCloseIn, db: DbSession, user: CurrentUser) -> B
                 "pending_offline_transfer_total_kobo": int(pending_total),
             },
         )
+    # The shift is over: end this cashier's sessions so a forgotten tablet cannot keep selling.
+    await db.execute(
+        update(AuthSession)
+        .where(AuthSession.user_id == user.id, AuthSession.revoked_at.is_(None))
+        .values(revoked_at=now)
+        .execution_options(synchronize_session=False)
+    )
     await db.commit()
 
     return BlindCloseOut(
@@ -245,6 +255,33 @@ async def scan_pack(body: ScanPackRequest, db: DbSession, user: CurrentUser) -> 
         menu_item_name=item_name,
         price_kobo=pack.price_kobo,
         reserved_at=pack.reserved_at,
+    )
+
+
+# =========================================================================== offline catalogue
+CATALOG_LIMIT = 5000
+
+
+@router.get("/packs/catalog", response_model=CatalogOut)
+async def pack_catalog(db: DbSession, user: CurrentUser) -> CatalogOut:
+    """PRINTED (unsold, unreserved) packs the tablet caches in IndexedDB so scanning works offline.
+    Conflicts with other tablets are settled at sync time by the pack row locks."""
+    rows = (
+        await db.execute(
+            select(QRPack.code, QRPack.menu_item_id, MenuItem.name, QRPack.price_kobo)
+            .join(MenuItem, MenuItem.id == QRPack.menu_item_id)
+            .where(QRPack.status == QRPackStatus.PRINTED)
+            .order_by(QRPack.code)
+            .limit(CATALOG_LIMIT + 1)
+        )
+    ).all()
+    return CatalogOut(
+        generated_at=utcnow(),
+        truncated=len(rows) > CATALOG_LIMIT,
+        packs=[
+            CatalogPack(code=c, menu_item_id=mid, menu_item_name=name, price_kobo=price)
+            for c, mid, name, price in rows[:CATALOG_LIMIT]
+        ],
     )
 
 
@@ -480,6 +517,12 @@ async def sync_orders(body: OrderSyncBatchIn, db: DbSession, user: CurrentUser) 
         results.append(result)
         if order is not None and needs_reconcile:
             to_reconcile.append((len(results) - 1, order))
+
+    if not get_settings().payment_gateway_enabled:
+        # No gateway: transfers stay pending until the owner confirms them with their PIN.
+        for index, _order in to_reconcile:
+            results[index].reconcile_outcome = "GATEWAY_DISABLED"
+        to_reconcile = []
 
     for index, order in to_reconcile:
         try:
