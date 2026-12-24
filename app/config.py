@@ -6,6 +6,9 @@ from pydantic import SecretStr
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 
+SESSION_COOKIE_NAME = "fab_session"
+
+
 class Settings(BaseSettings):
     model_config = SettingsConfigDict(env_file=".env", env_file_encoding="utf-8", extra="ignore")
 
@@ -15,6 +18,12 @@ class Settings(BaseSettings):
     allowed_hosts: str = ""  # comma-separated Host allow-list for production; empty = any
     max_request_body_bytes: int = 1_048_576
     session_ttl_hours: int = 12
+
+    # --- Sessions / alerts ----------------------------------------------------
+    single_session_per_user: bool = True  # a new cashier login ends that cashier's other sessions
+    return_token_in_body: bool | None = None  # None: only outside production (the PWA uses the cookie)
+    telegram_bot_token: SecretStr = SecretStr("")
+    telegram_owner_chat_id: str = ""
 
     # --- Payment gateway switch -----------------------------------------------
     # False: no poller, webhook answers 503, bank transfers wait for owner-PIN confirmation.
@@ -66,6 +75,21 @@ class Settings(BaseSettings):
     bcrypt_rounds: int = 10
     pin_max_failures: int = 5
     pin_lockout_seconds: int = 300
+
+
+    @property
+    def is_production(self) -> bool:
+        return self.environment.lower() == "production"
+
+    @property
+    def expose_token_in_body(self) -> bool:
+        if self.return_token_in_body is None:
+            return not self.is_production
+        return self.return_token_in_body
+
+    @property
+    def cors_origins(self) -> list[str]:
+        return [o.strip() for o in self.cors_allowed_origins.split(",") if o.strip()]
 
 
 @lru_cache

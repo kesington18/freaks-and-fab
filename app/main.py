@@ -90,10 +90,10 @@ if settings.allowed_hosts.strip():
 # Added last so it is the outermost layer: pre-flights and error responses get CORS headers too.
 app.add_middleware(
     CORSMiddleware,
-    allow_origins=_csv(settings.cors_allowed_origins),
-    allow_credentials=False,  # bearer token in a header, no cookies
+    allow_origins=settings.cors_origins,
+    allow_credentials=True,  # the PWA's session cookie (HttpOnly); origins are an explicit allow-list
     allow_methods=["GET", "POST", "OPTIONS"],
-    allow_headers=["Authorization", "Content-Type"],
+    allow_headers=["Authorization", "Content-Type", "X-Requested-With"],
     max_age=600,
 )
 

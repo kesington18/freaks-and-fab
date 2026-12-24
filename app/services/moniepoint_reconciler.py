@@ -47,6 +47,9 @@ from app.models import (
     utcnow,
 )
 from app.services.audit import write_audit
+from app.services.events import publish
+from app.services.notifier import notify_owner
+from app.services.qr_generator import format_naira
 from app.services.orders import CLAIMABLE_STATUSES, adjust_shift_unverified_total, complete_order
 
 logger = logging.getLogger(__name__)
@@ -480,6 +483,8 @@ async def _claim_with_payment(
     except IntegrityError:
         claimed = False
     await db.commit()  # always: releases the row locks, persists on success
+    if claimed:
+        publish("order_updated", {"order_id": str(order_id), "status": "COMPLETED", "via": source.value})
     return claimed
 
 
@@ -495,6 +500,7 @@ async def _bump_retry(db: AsyncSession, order_id: uuid.UUID, now: datetime) -> N
 
 async def _flag_discrepancy(db: AsyncSession, order_id: uuid.UUID, now: datetime, window_minutes: int) -> bool:
     flagged = False
+    alert = ""
     async with db.begin_nested():
         order = await lock_row(db, Order, order_id)
         if order is not None and order.status is OrderStatus.PENDING_SYNC_VERIFICATION:
@@ -522,7 +528,14 @@ async def _flag_discrepancy(db: AsyncSession, order_id: uuid.UUID, now: datetime
                 },
             )
             flagged = True
+            alert = (
+                f"🚨 Unverified transfer ₦{format_naira(order.total_amount_kobo)} "
+                f"from {order.offline_sender_name or 'unknown'} — no matching credit found"
+            )
     await db.commit()
+    if flagged:
+        publish("order_updated", {"order_id": str(order_id), "status": "UNVERIFIED_DISCREPANCY"})
+        notify_owner(alert)
     return flagged
 
 

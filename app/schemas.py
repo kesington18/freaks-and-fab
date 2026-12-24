@@ -6,7 +6,7 @@ from typing import Any, Literal, Self
 
 from pydantic import AwareDatetime, BaseModel, ConfigDict, Field, field_validator, model_validator
 
-from app.models import OrderStatus, PaymentMethod, QRPackStatus, UserRole
+from app.models import PLATFORM_SOURCES, OrderSource, OrderStatus, PaymentMethod, QRPackStatus, UserRole
 
 
 # ------------------------------------------------------------------ scan
@@ -50,21 +50,45 @@ class OrderSyncIn(BaseModel):
     customer_phone: str | None = Field(default=None, max_length=32)
     offline_sender_name: str | None = Field(default=None, max_length=120)
     offline_transfer_session_id: str | None = Field(default=None, max_length=64)
+    payment_reference: str | None = Field(default=None, max_length=64)  # card terminal approval code
+    order_source: OrderSource = OrderSource.WALK_IN
+    external_order_ref: str | None = Field(default=None, max_length=64)  # delivery app's order number
+    customer_name: str | None = Field(default=None, max_length=120)
 
     @model_validator(mode="after")
     def _validate_order(self) -> Self:
         codes = [i.pack_code for i in self.items]
         if len(set(codes)) != len(codes):
             raise ValueError("duplicate pack_code in order")
-        if self.payment_method is PaymentMethod.BANK_TRANSFER and self.is_offline:
-            if not self.offline_sender_name or not self.offline_transfer_session_id:
-                raise ValueError(
-                    "offline BANK_TRANSFER orders require non-empty offline_sender_name "
-                    "and offline_transfer_session_id"
-                )
+        method = self.payment_method
+
+        if method is PaymentMethod.PLATFORM:
+            if self.order_source not in PLATFORM_SOURCES:
+                raise ValueError("payment_method PLATFORM needs a delivery-app order_source (e.g. CHOWDECK)")
+            if not self.external_order_ref:
+                raise ValueError("delivery-app orders require external_order_ref (the app's order number)")
+        else:
+            if self.order_source in PLATFORM_SOURCES:
+                raise ValueError("delivery-app orders must use payment_method PLATFORM")
+            self.external_order_ref = None
+
+        if method is PaymentMethod.BANK_TRANSFER:
+            if not self.offline_sender_name:
+                raise ValueError("bank transfers require offline_sender_name (the sender's account name)")
         else:
             self.offline_sender_name = None
             self.offline_transfer_session_id = None
+
+        if method is PaymentMethod.POS_CARD:
+            if not self.payment_reference:
+                raise ValueError("card payments require payment_reference (the POS terminal approval code)")
+        elif method is not PaymentMethod.BANK_TRANSFER:
+            self.payment_reference = None
+
+        # Blank optional text is "not given".
+        self.customer_name = self.customer_name or None
+        self.customer_phone = self.customer_phone or None
+        self.offline_transfer_session_id = self.offline_transfer_session_id or None
         return self
 
 
@@ -134,7 +158,7 @@ class LoginIn(BaseModel):
 
 
 class LoginOut(BaseModel):
-    token: str
+    token: str | None = None  # only returned outside production; the PWA uses the HttpOnly cookie
     token_type: Literal["bearer"] = "bearer"
     expires_at: datetime
     user_id: uuid.UUID
@@ -158,6 +182,8 @@ class OwnerPinIn(BaseModel):
 
 class VoidOrderIn(OwnerPinIn):
     reason: str = Field(min_length=3, max_length=255)
+    # True: the pack is still sealed and in the shop, so it goes back on the shelf instead of being spoiled.
+    return_to_shelf: bool = False
 
 
 class SpoilPackIn(OwnerPinIn):
@@ -168,25 +194,66 @@ class ConfirmTransferIn(OwnerPinIn):
     note: str | None = Field(default=None, max_length=500)
 
 
-class PendingTransferOut(BaseModel):
+class PendingPaymentOut(BaseModel):
     order_id: uuid.UUID
     status: OrderStatus
+    payment_method: PaymentMethod
+    order_source: OrderSource
     total_amount_kobo: int
     staff_id: uuid.UUID
     staff_name: str
     is_offline: bool
+    customer_name: str | None
     offline_sender_name: str | None
     offline_transfer_session_id: str | None
+    payment_reference: str | None
+    external_order_ref: str | None
     created_at: datetime
     age_minutes: int
     pack_codes: list[str]
 
 
-class PendingTransfersOut(BaseModel):
+class PendingPaymentsOut(BaseModel):
     generated_at: datetime
     count: int
     total_kobo: int
-    transfers: list[PendingTransferOut]
+    payments: list[PendingPaymentOut]
+
+
+class RecentOrderOut(BaseModel):
+    order_id: uuid.UUID
+    created_at: datetime
+    status: OrderStatus
+    payment_method: PaymentMethod
+    order_source: OrderSource
+    total_amount_kobo: int
+    staff_name: str
+    customer_name: str | None
+    customer_phone: str | None
+    offline_sender_name: str | None
+    payment_reference: str | None
+    external_order_ref: str | None
+    pack_codes: list[str]
+
+
+class SummaryRow(BaseModel):
+    payment_method: PaymentMethod
+    order_source: OrderSource
+    status: OrderStatus
+    orders: int
+    total_kobo: int
+
+
+class SummaryOut(BaseModel):
+    day: str
+    completed_orders: int
+    completed_total_kobo: int
+    pending_orders: int
+    pending_total_kobo: int
+    voided_orders: int
+    by_method: dict[str, int]  # completed sales, kobo
+    by_source: dict[str, int]  # completed sales, kobo
+    rows: list[SummaryRow]
 
 
 class OverrideResult(BaseModel):

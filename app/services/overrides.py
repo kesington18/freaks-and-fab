@@ -10,6 +10,7 @@ from app.config import get_settings
 from app.models import AuditAction, AuditSeverity, User, UserRole, lock_row, utcnow
 from app.security import verify_pin_async
 from app.services.audit import write_audit
+from app.services.notifier import notify_owner
 
 
 async def verify_owner_override(db: AsyncSession, acting: User, owner_pin: str) -> User:
@@ -62,6 +63,8 @@ async def verify_owner_override(db: AsyncSession, acting: User, owner_pin: str) 
         details={"locked_out": locked},
     )
     await db.commit()
+    if locked:
+        notify_owner(f"🔒 {actor.full_name} entered a wrong owner PIN {settings.pin_max_failures} times and is locked out")
     raise HTTPException(
         status.HTTP_403_FORBIDDEN,
         detail={"code": "OWNER_PIN_INVALID", "message": "Owner PIN not accepted"},

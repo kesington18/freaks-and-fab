@@ -28,6 +28,10 @@ from app.services.moniepoint_reconciler import (
     rank_offline_candidates,
     session_suffix_matches,
 )
+from pydantic import ValidationError
+
+from app.models import OrderSource
+from app.schemas import OrderSyncIn
 from app.services.qr_generator import LabelSpec, format_naira, make_serial, render_labels_pdf
 
 
@@ -188,3 +192,32 @@ def test_session_token_helpers() -> None:
     assert hash_token(a) == hash_token(a) and hash_token(a) != hash_token(b) and len(hash_token(a)) == 64
     assert a not in hash_token(a)
     assert not verify_pin("1234", DUMMY_PIN_HASH) and verify_pin("0000", DUMMY_PIN_HASH)
+
+
+def _payload(method: str, **extra: object) -> dict:
+    return {
+        "client_event_id": "evt-unit-0001", "payment_method": method, "total_amount_kobo": 150000,
+        "items": [{"pack_code": "JOL-20261224-0001"}], "created_at": "2026-12-24T10:00:00+01:00", **extra,
+    }
+
+
+def test_order_payload_rules() -> None:
+    ok = OrderSyncIn.model_validate(_payload("CASH", customer_name="  ", customer_phone="", payment_reference="zzz", external_order_ref="x"))
+    assert ok.customer_name is None and ok.customer_phone is None and ok.payment_reference is None and ok.external_order_ref is None
+    assert ok.order_source is OrderSource.WALK_IN
+    # delivery apps
+    app_order = OrderSyncIn.model_validate(_payload("PLATFORM", order_source="GLOVO", external_order_ref="G-1"))
+    assert app_order.order_source is OrderSource.GLOVO
+    for bad in (
+        _payload("PLATFORM", order_source="CHOWDECK"),
+        _payload("PLATFORM", order_source="WALK_IN", external_order_ref="a"),
+        _payload("CASH", order_source="CHOWDECK", external_order_ref="a"),
+        _payload("POS_CARD"),
+        _payload("BANK_TRANSFER"),
+        _payload("BANK_TRANSFER", is_offline=True, offline_transfer_session_id="123456"),  # session id alone is not enough
+    ):
+        with pytest.raises(ValidationError):
+            OrderSyncIn.model_validate(bad)
+    # transfer: sender name is enough, session id optional, empty session id becomes None
+    t = OrderSyncIn.model_validate(_payload("BANK_TRANSFER", offline_sender_name="Ade", offline_transfer_session_id=""))
+    assert t.offline_sender_name == "Ade" and t.offline_transfer_session_id is None

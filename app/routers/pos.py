@@ -44,6 +44,7 @@ from app.schemas import (
     ShiftOpenOut,
 )
 from app.security import normalize_ng_phone
+from app.services.announce import announce_order_created
 from app.services.audit import write_audit
 from app.services.moniepoint_reconciler import reconcile_offline_order
 from app.services.orders import complete_order, upsert_customer
@@ -140,7 +141,8 @@ async def blind_close(body: BlindCloseIn, db: DbSession, user: CurrentUser) -> B
     pending_total = (
         await db.execute(
             select(func.coalesce(func.sum(Order.total_amount_kobo), 0)).where(
-                Order.shift_session_id == shift.id, Order.status == OrderStatus.PENDING_SYNC_VERIFICATION
+                Order.shift_session_id == shift.id,
+                Order.status.in_([OrderStatus.PENDING_PAYMENT, OrderStatus.PENDING_SYNC_VERIFICATION]),
             )
         )
     ).scalar_one()
@@ -343,7 +345,7 @@ async def _create_order(
     customer_id: uuid.UUID | None = None
     if payload.customer_phone:
         try:
-            customer_id = await upsert_customer(db, normalize_ng_phone(payload.customer_phone))
+            customer_id = await upsert_customer(db, normalize_ng_phone(payload.customer_phone), payload.customer_name)
         except ValueError:
             warnings.append("INVALID_CUSTOMER_PHONE")
 
@@ -359,6 +361,10 @@ async def _create_order(
         is_offline=payload.is_offline,
         offline_sender_name=payload.offline_sender_name,
         offline_transfer_session_id=payload.offline_transfer_session_id,
+        payment_reference=payload.payment_reference,
+        order_source=payload.order_source,
+        external_order_ref=payload.external_order_ref,
+        customer_name=payload.customer_name,
         created_at=created_at,
         synced_at=now,
     )
@@ -386,14 +392,16 @@ async def _create_order(
         order.status = (
             OrderStatus.PENDING_SYNC_VERIFICATION if payload.is_offline else OrderStatus.PENDING_PAYMENT
         )
-    else:  # CASH / POS_CARD are confirmed at the till
+    elif payload.payment_method is PaymentMethod.POS_CARD:
+        order.status = OrderStatus.PENDING_PAYMENT  # the owner confirms the terminal's alert
+    else:  # CASH, and delivery-app (PLATFORM) orders which the platform settles later
         await complete_order(db, order, now=now)
     await db.flush()
     return order
 
 
 async def _process_one(
-    db: DbSession, staff_id: uuid.UUID, raw: dict[str, object], now: datetime
+    db: DbSession, staff_id: uuid.UUID, staff_name: str, raw: dict[str, object], now: datetime
 ) -> tuple[OrderSyncResult, Order | None, bool]:
     """Returns (result, order, needs_reconcile)."""
     raw_event_id = raw.get("client_event_id")
@@ -489,6 +497,7 @@ async def _process_one(
         )
 
     await db.commit()
+    announce_order_created(order, staff_name)
     result = OrderSyncResult(
         client_event_id=payload.client_event_id,
         outcome="CREATED",
@@ -508,12 +517,13 @@ async def sync_orders(body: OrderSyncBatchIn, db: DbSession, user: CurrentUser) 
     (no database locks are held during the provider call).
     """
     staff_id = user.id
+    staff_name = user.full_name
     now = utcnow()
     results: list[OrderSyncResult] = []
     to_reconcile: list[tuple[int, Order]] = []
 
     for raw in body.orders:
-        result, order, needs_reconcile = await _process_one(db, staff_id, raw, now)
+        result, order, needs_reconcile = await _process_one(db, staff_id, staff_name, raw, now)
         results.append(result)
         if order is not None and needs_reconcile:
             to_reconcile.append((len(results) - 1, order))

@@ -67,13 +67,14 @@ async def main() -> None:
         await conn.run_sync(m.Base.metadata.drop_all)
         await conn.run_sync(m.Base.metadata.create_all)
 
-    owner_id, staff_id, staff2_id, staff3_id, item_id = (uuid.uuid4() for _ in range(5))
+    owner_id, staff_id, staff2_id, staff3_id, staff4_id, item_id = (uuid.uuid4() for _ in range(6))
     async with SessionLocal() as db:
         db.add_all([
             m.User(id=owner_id, username="owner", full_name="Owner", role=m.UserRole.OWNER, pin_hash=hash_pin("9999")),
             m.User(id=staff_id, username="ada", full_name="Ada", role=m.UserRole.STAFF, pin_hash=hash_pin("1111")),
             m.User(id=staff2_id, username="bola", full_name="Bola", role=m.UserRole.STAFF, pin_hash=hash_pin("2222")),
             m.User(id=staff3_id, username="carl", full_name="Carl", role=m.UserRole.STAFF, pin_hash=hash_pin("3333")),
+            m.User(id=staff4_id, username="dina", full_name="Dina", role=m.UserRole.STAFF, pin_hash=hash_pin("4444")),
             m.MenuItem(id=item_id, code="JOL", name="Jollof Rice & Chicken", price_kobo=150000),
         ])
         await db.commit()
@@ -95,6 +96,7 @@ async def main() -> None:
         async def login(username: str, pin: str) -> dict[str, str]:
             r = await c.post("/auth/login", json={"username": username, "pin": pin})
             assert r.status_code == 200, r.text
+            c.cookies.clear()  # use the bearer token; the cookie path is tested separately
             return {"Authorization": f"Bearer {r.json()['token']}"}
 
         # ------------------------------------------------------------------ auth
@@ -119,12 +121,16 @@ async def main() -> None:
         assert locked.status_code == 429 and "retry-after" in locked.headers, locked.text
         assert await count(m.AuditLog, m.AuditLog.action == m.AuditAction.LOGIN_LOCKED_OUT) == 1
         assert (await c.get("/auth/me", headers=H_CARL)).status_code == 200  # existing session unaffected
+        # one live login per cashier: signing in again ends the first session
+        H_ADA_OLD, H_ADA = H_ADA, await login("ada", "1111")
+        assert (await c.get("/auth/me", headers=H_ADA_OLD)).status_code == 401
+        assert (await c.get("/auth/me", headers=H_ADA)).status_code == 200
         # logout revokes
-        H_TMP = await login("ada", "1111")
+        H_TMP = await login("dina", "4444")
         assert (await c.post("/auth/logout", headers=H_TMP)).status_code == 204
         assert (await c.get("/auth/me", headers=H_TMP)).status_code == 401
         # expired session
-        H_OLD = await login("bola", "2222")
+        H_OLD = await login("dina", "4444")
         async with SessionLocal() as db:
             await db.execute(text("UPDATE auth_sessions SET expires_at = now() - interval '1 minute' WHERE id = (SELECT id FROM auth_sessions ORDER BY created_at DESC LIMIT 1)"))
             await db.commit()
@@ -132,12 +138,12 @@ async def main() -> None:
         print("ok  auth: token login, hashed storage, DB lockout, logout, expiry")
 
         # ------------------------------------------------------------------ batches
-        r = await c.post("/pos/qr-batches", json={"menu_item_id": str(item_id), "quantity": 14}, headers=H_OWNER)
+        r = await c.post("/pos/qr-batches", json={"menu_item_id": str(item_id), "quantity": 24}, headers=H_OWNER)
         assert r.status_code == 201 and r.content.startswith(b"%PDF"), r.text
         assert (await c.post("/pos/qr-batches", json={"menu_item_id": str(item_id), "quantity": 3}, headers=H_ADA)).status_code == 403
         async with SessionLocal() as db:
             codes = (await db.execute(select(m.QRPack.code).order_by(m.QRPack.sequence))).scalars().all()
-        assert len(codes) == 14 and len(set(codes)) == 14, codes
+        assert len(codes) == 24 and len(set(codes)) == 24, codes
         assert (await c.get(f"/pos/qr-batches/{r.headers['X-QR-Batch-Id']}/pdf", headers=H_OWNER)).status_code == 200
         print("ok  batch generation, PDF, reprint, owner-only")
 
@@ -181,7 +187,7 @@ async def main() -> None:
         assert await count(m.AuditLog, m.AuditLog.action == m.AuditAction.SOLD_PACK_RESCAN) == 1
         print("ok  cash order, idempotent resend, customer upsert, SOLD rescan audited")
 
-        bad = order("evt-bad-0001", [codes[2]], "BANK_TRANSFER", is_offline=True, offline_sender_name="Ade")
+        bad = order("evt-bad-0001", [codes[2]], "BANK_TRANSFER", is_offline=True)  # no sender name
         r = (await sync(H_ADA, bad))[0]
         assert r["outcome"] == "REJECTED" and r["error_code"] == "INVALID_PAYLOAD", r
 
@@ -253,9 +259,9 @@ async def main() -> None:
         r = (await sync(H_ADA, pending))[0]
         assert r["status"] == "PENDING_SYNC_VERIFICATION", r
         pending_id = r["order_id"]
-        assert (await c.get("/owner/pending-transfers", headers=H_ADA)).status_code == 403
-        inbox = (await c.get("/owner/pending-transfers", headers=H_OWNER)).json()
-        mine = [t for t in inbox["transfers"] if t["order_id"] == pending_id]
+        assert (await c.get("/owner/pending-payments", headers=H_ADA)).status_code == 403
+        inbox = (await c.get("/owner/pending-payments", headers=H_OWNER)).json()
+        mine = [t for t in inbox["payments"] if t["order_id"] == pending_id]
         assert len(mine) == 1 and mine[0]["offline_sender_name"] == "Chidi Obi" and mine[0]["pack_codes"] == [codes[5]], inbox
         assert mine[0]["staff_name"] == "Ada" and inbox["count"] >= 1 and inbox["total_kobo"] >= 150000
 
@@ -264,7 +270,7 @@ async def main() -> None:
         assert r.status_code == 409 and r.json()["detail"]["code"] == "PACK_IN_ORDER", r.text
 
         # manual transfer confirmation: owner session + owner PIN, staff cannot
-        url = f"/owner/orders/{pending_id}/confirm-transfer"
+        url = f"/owner/orders/{pending_id}/confirm-payment"
         assert (await c.post(url, json={"owner_pin": "9999"}, headers=H_ADA)).status_code == 403
         r = await c.post(url, json={"owner_pin": "0000"}, headers=H_OWNER)
         assert r.status_code == 403 and r.json()["detail"]["code"] == "OWNER_PIN_INVALID", r.text
@@ -321,6 +327,129 @@ async def main() -> None:
         r = await c.post(f"/owner/packs/{codes[9]}/spoil", json={"owner_pin": "9999", "reason": "right pin now"}, headers=H_CARL)
         assert r.status_code == 429 and r.json()["detail"]["code"] == "OVERRIDE_LOCKED", r.text
         print("ok  owner-PIN guessing locks the cashier out")
+
+        # ------------------------------------------------------------------ MVP additions
+        # customer capture: a name alone is kept on the order; name + phone builds the customer record
+        r = (await sync(H_BOLA, order("evt-cust-0001", [codes[11]], "CASH", customer_name="Mama Ngozi")))[0]
+        assert r["status"] == "COMPLETED", r
+        async with SessionLocal() as db:
+            o = (await db.execute(select(m.Order).where(m.Order.client_event_id == "evt-cust-0001"))).scalar_one()
+            assert o.customer_name == "Mama Ngozi" and o.customer_id is None and o.order_source is m.OrderSource.WALK_IN
+        await sync(H_BOLA, order("evt-cust-0002", [codes[12]], "CASH", customer_name="Tunde A", customer_phone="08031234567"))
+        await sync(H_BOLA, order("evt-cust-0003", [codes[13]], "CASH", customer_name="Someone Else", customer_phone="+2348031234567"))
+        async with SessionLocal() as db:
+            cu = (await db.execute(select(m.Customer).where(m.Customer.phone_e164 == "+2348031234567"))).scalar_one()
+            assert cu.name == "Tunde A" and cu.total_orders == 2, (cu.name, cu.total_orders)
+
+        # delivery-app orders: PLATFORM payment, app order number required, completes at once
+        r = (await sync(H_BOLA, order("evt-app-0001", [codes[14]], "PLATFORM", order_source="CHOWDECK", external_order_ref="CHD-48291", customer_name="Chowdeck customer")))[0]
+        assert r["status"] == "COMPLETED", r
+        for event, method, extra in (
+            ("evt-app-0002", "PLATFORM", {"order_source": "CHOWDECK"}),  # no app order number
+            ("evt-app-0003", "CASH", {"order_source": "GLOVO"}),  # app source must be paid by the platform
+            ("evt-app-0004", "PLATFORM", {"order_source": "WALK_IN", "external_order_ref": "x1"}),  # PLATFORM needs an app source
+        ):
+            r = (await sync(H_BOLA, order(event, [codes[15]], method, **extra)))[0]
+            assert r["outcome"] == "REJECTED" and r["error_code"] == "INVALID_PAYLOAD", (event, r)
+
+        # card: terminal approval code required, then it waits for the owner
+        r = (await sync(H_BOLA, order("evt-card-0001", [codes[15]], "POS_CARD")))[0]
+        assert r["error_code"] == "INVALID_PAYLOAD", r
+        r = (await sync(H_BOLA, order("evt-card-0002", [codes[15]], "POS_CARD", payment_reference="483920", customer_name="Kemi")))[0]
+        assert r["status"] == "PENDING_PAYMENT", r
+        card_id = r["order_id"]
+        inbox = (await c.get("/owner/pending-payments", headers=H_OWNER)).json()
+        row = next(p for p in inbox["payments"] if p["order_id"] == card_id)
+        assert row["payment_method"] == "POS_CARD" and row["payment_reference"] == "483920" and row["customer_name"] == "Kemi"
+        assert (await c.post(f"/owner/orders/{card_id}/confirm-payment", json={"owner_pin": "9999"}, headers=H_BOLA)).status_code == 403
+        r = await c.post(f"/owner/orders/{card_id}/confirm-payment", json={"owner_pin": "9999", "note": "POS alert seen"}, headers=H_OWNER)
+        assert r.status_code == 200 and r.json()["status"] == "COMPLETED", r.text
+
+        # transfers: sender name always required; the session id is optional
+        r = (await sync(H_BOLA, order("evt-tr-0001", [codes[16]], "BANK_TRANSFER")))[0]
+        assert r["error_code"] == "INVALID_PAYLOAD", r
+        r = (await sync(H_BOLA, order("evt-tr-0004", [codes[17]], "BANK_TRANSFER", is_offline=True, offline_sender_name="No Session")))[0]
+        assert r["status"] == "PENDING_SYNC_VERIFICATION", r
+        r2 = await c.post(f"/owner/orders/{r['order_id']}/confirm-payment", json={"owner_pin": "9999"}, headers=H_OWNER)
+        assert r2.status_code == 200, r2.text
+
+        # void with "return to shelf": the sealed pack goes back on sale, the order line is released
+        r = (await sync(H_BOLA, order("evt-tr-0002", [codes[16]], "BANK_TRANSFER", offline_sender_name="Bisi Ade")))[0]
+        assert r["status"] == "PENDING_PAYMENT", r
+        shelf_order = r["order_id"]
+        vr = await c.post(f"/owner/orders/{shelf_order}/void", json={"owner_pin": "9999", "reason": "customer changed mind", "return_to_shelf": True}, headers=H_BOLA)
+        assert vr.status_code == 200, vr.text
+        async with SessionLocal() as db:
+            pk = (await db.execute(select(m.QRPack).where(m.QRPack.code == codes[16]))).scalar_one()
+            assert pk.status is m.QRPackStatus.PRINTED and pk.order_id is None and pk.reserved_by_staff_id is None
+            released = (await db.execute(select(func.count()).select_from(m.OrderItem).where(m.OrderItem.order_id == uuid.UUID(shelf_order), m.OrderItem.released_at.is_not(None)))).scalar_one()
+            assert released == 1
+            assert (await db.execute(select(m.AuditLog).where(m.AuditLog.action == m.AuditAction.VOID).order_by(m.AuditLog.created_at.desc()).limit(1))).scalar_one().details["returned_to_shelf"] is True
+        r = (await sync(H_BOLA, order("evt-tr-0003", [codes[16]], "CASH")))[0]
+        assert r["status"] == "COMPLETED", r  # the same pack sold again
+        print("ok  customer name/phone, delivery-app orders, card + transfer owner confirmation, return-to-shelf")
+
+        # owner screens: summary split by method and source, recent feed with filters
+        summ = (await c.get("/owner/summary", headers=H_OWNER)).json()
+        assert summ["by_source"].get("CHOWDECK") == 150000 and summ["by_method"].get("PLATFORM") == 150000, summ
+        assert summ["completed_orders"] >= 8 and summ["voided_orders"] >= 2 and summ["pending_orders"] >= 0, summ
+        assert (await c.get("/owner/summary", headers=H_ADA)).status_code == 403
+        recent = (await c.get("/owner/orders/recent?limit=5&source=CHOWDECK", headers=H_OWNER)).json()
+        assert len(recent) == 1 and recent[0]["external_order_ref"] == "CHD-48291" and recent[0]["staff_name"] == "Bola", recent
+        print("ok  owner summary by method/source and recent-orders feed")
+
+        # live feed: the owner's event stream sees new orders; staff cannot open it
+        assert (await c.get("/owner/events?max_events=1", headers=H_ADA)).status_code == 403
+        stream = asyncio.create_task(c.get("/owner/events?max_events=2", headers=H_OWNER))
+        await asyncio.sleep(0.5)
+        await sync(H_BOLA, order("evt-live-0001", [codes[18]], "CASH"))
+        await sync(H_BOLA, order("evt-live-0002", [codes[19]], "CASH"))
+        resp = await asyncio.wait_for(stream, 10)
+        assert resp.status_code == 200 and resp.headers["content-type"].startswith("text/event-stream")
+        assert resp.text.count("event: order_created") == 2, resp.text
+        print("ok  live event stream delivers order_created events to the owner only")
+
+        # Telegram alerts: waiting payments, voids; never plain cash sales
+        from app.services import notifier
+
+        sent: list[str] = []
+
+        async def fake_post(text: str) -> None:
+            sent.append(text)
+
+        notifier._post_telegram = fake_post  # type: ignore[assignment]
+        os.environ["TELEGRAM_BOT_TOKEN"] = "123:abc"; os.environ["TELEGRAM_OWNER_CHAT_ID"] = "42"; get_settings.cache_clear()
+        r = (await sync(H_BOLA, order("evt-tg-0001", [codes[20]], "POS_CARD", payment_reference="777111", customer_name="Alert Test")))[0]
+        await sync(H_BOLA, order("evt-tg-0002", [codes[21]], "CASH"))
+        await asyncio.sleep(0.2)
+        assert len(sent) == 1 and "needs your confirmation" in sent[0] and "₦1,500" in sent[0] and "Bola" in sent[0] and "777111" in sent[0], sent
+        await c.post(f"/owner/orders/{r['order_id']}/void", json={"owner_pin": "9999", "reason": "walked out"}, headers=H_BOLA)
+        await asyncio.sleep(0.2)
+        assert len(sent) == 2 and "voided" in sent[1] and "walked out" in sent[1], sent
+        os.environ.pop("TELEGRAM_BOT_TOKEN"); os.environ.pop("TELEGRAM_OWNER_CHAT_ID"); get_settings.cache_clear()
+        print("ok  Telegram alerts for waiting payments and voids")
+
+        # cookie sessions: HttpOnly cookie for the PWA, CSRF header required, logout clears it
+        async with httpx.AsyncClient(transport=transport, base_url="http://t/api/v1") as cc:
+            r = await cc.post("/auth/login", json={"username": "owner", "pin": "9999"})
+            sc = r.headers["set-cookie"].lower()
+            assert "httponly" in sc and "samesite=strict" in sc and "path=/api/v1" in sc and "fab_session=" in sc, sc
+            assert (await cc.get("/auth/me")).status_code == 200  # cookie alone authenticates reads
+            body = {"owner_pin": "9999", "reason": "csrf probe"}
+            assert (await cc.post("/owner/packs/NOPE-00000000-0000/spoil", json=body)).status_code == 403  # no CSRF header
+            bad = {"X-Requested-With": "fab-pwa", "Origin": "http://evil.example"}
+            assert (await cc.post("/owner/packs/NOPE-00000000-0000/spoil", json=body, headers=bad)).status_code == 403
+            ok = {"X-Requested-With": "fab-pwa", "Origin": "http://localhost:5173"}
+            assert (await cc.post("/owner/packs/NOPE-00000000-0000/spoil", json=body, headers=ok)).status_code == 404  # passed auth
+            assert (await cc.post("/auth/logout")).status_code == 403
+            assert (await cc.post("/auth/logout", headers=ok)).status_code == 204
+            assert (await cc.get("/auth/me")).status_code == 401
+        os.environ["ENVIRONMENT"] = "production"; get_settings.cache_clear()
+        async with httpx.AsyncClient(transport=transport, base_url="http://t/api/v1") as cc:
+            r = await cc.post("/auth/login", json={"username": "owner", "pin": "9999"})
+            assert r.json()["token"] is None and "secure" in r.headers["set-cookie"].lower(), r.text
+        os.environ.pop("ENVIRONMENT"); get_settings.cache_clear()
+        print("ok  HttpOnly/SameSite cookie sessions, CSRF checks, production hides the token from the body")
 
         # ------------------------------------------------------------------ offline catalogue
         cat = (await c.get("/pos/packs/catalog", headers=H_ADA)).json()

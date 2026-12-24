@@ -2,6 +2,7 @@
 
 - [x] **Slice 1:** Database Models (`models.py`), 40x30mm Thermal QR Sticker Generator, Moniepoint Webhook + `paymentSourceInformation` Offline Auto-Reconciliation API
 - [x] **Slice 1.5:** Security hardening (token sessions, DB lockouts, CORS, headers), owner-PIN approvals (spoil / void / manual transfer confirmation), offline pack catalogue, payment-gateway switch
+- [x] **Slice 1.6:** MVP backend: order sources (walk-in / delivery apps), customer name + phone, card and transfer owner-confirmation queue, return-to-shelf voids, HttpOnly-cookie sessions, one login per cashier, live owner feed, Telegram alerts
 - [ ] **Slice 2:** React + TypeScript + Dexie.js Offline PWA Scanner & Offline Transfer Fallback UI
 - [ ] **Slice 3:** Owner Real-Time Dashboard (Live Transfers, Blind Shift Variance Reports, Inventory & Customer CRM)
 
@@ -29,3 +30,14 @@
 - Hardening: CORS allow-list, `no-store`/`nosniff`/`X-Frame-Options`, `/docs` off in production, 1 MB body cap, optional host allow-list.
 - Verified: `pytest -q` (24 unit tests) and `python -m tests.smoke_integration` (17 end-to-end checks against PostgreSQL 16, including the migration of an old-schema database).
 - Not yet done: notifications to the owner (email / push) — the pending-transfers list is the source of truth until Slice 3; a receipt-photo upload for transfers; per-IP login rate limiting at the proxy.
+
+## Slice 1.6 notes (MVP backend)
+- **Existing database?** Run `python -m scripts.migrate_slice_1_6` once (after `migrate_slice_1_5`). Safe to run twice.
+- Orders: `order_source`, `external_order_ref`, `customer_name`, `payment_reference`; new `PaymentMethod.PLATFORM` for delivery apps. Rules are in `CLAUDE.md` rule 10 and enforced by `OrderSyncIn` and database check constraints.
+- Card (POS) and bank-transfer orders wait in `GET /owner/pending-payments`; the owner settles them with `POST /owner/orders/{id}/confirm-payment` (owner session + PIN). Cash and delivery-app orders complete immediately and appear in the owner feed.
+- Bank transfers need only the sender name; the session id is optional (receipts often show a transaction reference instead).
+- Void can `return_to_shelf` (owner PIN, audited) so sealed food is not written off; `order_items.released_at` frees the pack for a new sale.
+- Auth: `fab_session` HttpOnly + SameSite=Strict cookie (PWA), `X-Requested-With: fab-pwa` + allow-listed Origin on cookie writes; token in the body only outside production; one live login per cashier (`SINGLE_SESSION_PER_USER`).
+- Owner feed: `GET /owner/events` (SSE), `/owner/orders/recent`, `/owner/summary`; Telegram alerts via `TELEGRAM_BOT_TOKEN` + `TELEGRAM_OWNER_CHAT_ID` (`python -m scripts.telegram_chat_id` finds the chat id).
+- Verified: `pytest -q` (25 unit tests) and `python -m tests.smoke_integration` (20 end-to-end checks against PostgreSQL 16, plus a migration run on a Slice 1.5 database).
+- Deferred on purpose: ingredient inventory, device/IP binding of staff, the payment gateway (switch is off), email/push notifications, receipt photos, refunds and discounts, multi-worker live feed.

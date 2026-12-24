@@ -72,6 +72,24 @@ class PaymentMethod(enum.StrEnum):
     CASH = "CASH"
     POS_CARD = "POS_CARD"
     BANK_TRANSFER = "BANK_TRANSFER"
+    PLATFORM = "PLATFORM"  # paid by a delivery app, settled to the shop by the platform later
+
+
+class OrderSource(enum.StrEnum):
+    WALK_IN = "WALK_IN"
+    PHONE_ORDER = "PHONE_ORDER"
+    OWN_DELIVERY = "OWN_DELIVERY"
+    CHOWDECK = "CHOWDECK"
+    GLOVO = "GLOVO"
+    BOLT_FOOD = "BOLT_FOOD"
+    JUMIA_FOOD = "JUMIA_FOOD"
+    OTHER_APP = "OTHER_APP"
+
+
+# Sources where a delivery platform collects the customer's money.
+PLATFORM_SOURCES = frozenset(
+    {OrderSource.CHOWDECK, OrderSource.GLOVO, OrderSource.BOLT_FOOD, OrderSource.JUMIA_FOOD, OrderSource.OTHER_APP}
+)
 
 
 class OrderStatus(enum.StrEnum):
@@ -313,11 +331,18 @@ class Order(IdMixin, TimestampMixin, Base):
     __tablename__ = "orders"
     __table_args__ = (
         CheckConstraint("total_amount_kobo >= 0", name="total_non_negative"),
+        # Every bank transfer needs the sender's name; the owner checks it against their bank alert.
         CheckConstraint(
-            "NOT (is_offline AND payment_method = 'BANK_TRANSFER') OR "
-            "(btrim(coalesce(offline_sender_name, '')) <> '' "
-            "AND btrim(coalesce(offline_transfer_session_id, '')) <> '')",
-            name="offline_transfer_fields_required",
+            "payment_method <> 'BANK_TRANSFER' OR btrim(coalesce(offline_sender_name, '')) <> ''",
+            name="transfer_sender_required",
+        ),
+        CheckConstraint(
+            "payment_method <> 'PLATFORM' OR btrim(coalesce(external_order_ref, '')) <> ''",
+            name="platform_ref_required",
+        ),
+        CheckConstraint(
+            "payment_method <> 'POS_CARD' OR btrim(coalesce(payment_reference, '')) <> ''",
+            name="card_ref_required",
         ),
         Index("ix_orders_match", "status", "payment_method", "total_amount_kobo", "created_at"),
         Index("ix_orders_shift_status", "shift_session_id", "status"),
@@ -335,8 +360,14 @@ class Order(IdMixin, TimestampMixin, Base):
     total_amount_kobo: Mapped[int] = mapped_column(BigInteger)
     is_offline: Mapped[bool] = mapped_column(Boolean, default=False, server_default=false())
 
-    offline_sender_name: Mapped[str | None] = mapped_column(String(120))
-    offline_transfer_session_id: Mapped[str | None] = mapped_column(String(64))
+    offline_sender_name: Mapped[str | None] = mapped_column(String(120))  # bank transfers: sender's account name
+    offline_transfer_session_id: Mapped[str | None] = mapped_column(String(64))  # optional NIP session digits
+    payment_reference: Mapped[str | None] = mapped_column(String(64))  # card: terminal approval code
+    order_source: Mapped[OrderSource] = mapped_column(
+        _enum(OrderSource, "order_source"), default=OrderSource.WALK_IN, server_default="WALK_IN", index=True
+    )
+    external_order_ref: Mapped[str | None] = mapped_column(String(64))  # the delivery app's own order number
+    customer_name: Mapped[str | None] = mapped_column(String(120))  # optional; blank = walk-in
     flagged_by_staff_id: Mapped[uuid.UUID | None] = mapped_column(ForeignKey("users.id"))
     flagged_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
     sync_retry_count: Mapped[int] = mapped_column(Integer, default=0, server_default="0")
@@ -348,12 +379,17 @@ class Order(IdMixin, TimestampMixin, Base):
 
 class OrderItem(IdMixin, TimestampMixin, Base):
     __tablename__ = "order_items"
-    __table_args__ = (CheckConstraint("unit_price_kobo > 0", name="price_positive"),)
+    __table_args__ = (
+        CheckConstraint("unit_price_kobo > 0", name="price_positive"),
+        # A pack sits in at most one ACTIVE order line; a voided order releases its lines.
+        Index("uq_order_items_active_pack", "qr_pack_id", unique=True, postgresql_where=text("released_at IS NULL")),
+    )
 
     order_id: Mapped[uuid.UUID] = mapped_column(ForeignKey("orders.id", ondelete="CASCADE"), index=True)
     menu_item_id: Mapped[uuid.UUID] = mapped_column(ForeignKey("menu_items.id"))
-    qr_pack_id: Mapped[uuid.UUID] = mapped_column(ForeignKey("qr_packs.id"), unique=True)  # a pack is sold once
+    qr_pack_id: Mapped[uuid.UUID] = mapped_column(ForeignKey("qr_packs.id"))
     unit_price_kobo: Mapped[int] = mapped_column(BigInteger)
+    released_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))  # set when returned to shelf
 
 
 # --------------------------------------------------------------------------- payments

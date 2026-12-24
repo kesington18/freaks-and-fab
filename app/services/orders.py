@@ -29,14 +29,15 @@ CLAIMABLE_STATUSES: frozenset[OrderStatus] = frozenset(
 )
 
 
-async def upsert_customer(db: AsyncSession, phone_e164: str) -> uuid.UUID:
-    """Insert-or-touch a Customer by normalised phone; returns its id."""
-    stmt = (
-        pg_insert(Customer)
-        .values(id=uuid.uuid4(), phone_e164=phone_e164, total_orders=0, total_spent_kobo=0)
-        .on_conflict_do_update(index_elements=["phone_e164"], set_={"updated_at": func.now()})
-        .returning(Customer.id)
+async def upsert_customer(db: AsyncSession, phone_e164: str, name: str | None = None) -> uuid.UUID:
+    """Insert-or-touch a Customer by normalised phone; returns its id. A known name is never overwritten."""
+    insert = pg_insert(Customer).values(
+        id=uuid.uuid4(), phone_e164=phone_e164, name=name, total_orders=0, total_spent_kobo=0
     )
+    stmt = insert.on_conflict_do_update(
+        index_elements=["phone_e164"],
+        set_={"updated_at": func.now(), "name": func.coalesce(Customer.name, insert.excluded.name)},
+    ).returning(Customer.id)
     return (await db.execute(stmt)).scalar_one()
 
 

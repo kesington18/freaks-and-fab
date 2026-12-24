@@ -12,3 +12,5 @@ description: Builds and verifies features for freaks-and-fab while enforcing ser
 6. Never reintroduce PIN headers: requests use the bearer token from `/auth/login`; the PWA never stores a PIN.
 7. Every owner-PIN action goes through `verify_owner_override` and writes an `AuditLog` row with `approved_by_owner_id`; never skip the audit row.
 8. With `PAYMENT_GATEWAY_ENABLED=false`, bank transfers are settled only by owner-PIN confirmation; never auto-complete them.
+9. Orders carry an `order_source`; delivery-app orders are `PLATFORM` payments with the app's order number. Card and transfer orders wait for owner confirmation when the gateway is off.
+10. Session tokens live only in the HttpOnly cookie; never store a token or PIN in localStorage/IndexedDB.

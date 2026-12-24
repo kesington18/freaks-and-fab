@@ -3,11 +3,11 @@
 from datetime import timedelta
 
 from fastapi import APIRouter, HTTPException, Response, status
-from sqlalchemy import delete, select
+from sqlalchemy import delete, select, update
 
-from app.config import get_settings
+from app.config import SESSION_COOKIE_NAME, get_settings
 from app.deps import CurrentAuth, DbSession
-from app.models import AuditAction, AuditSeverity, AuthSession, User, utcnow
+from app.models import AuditAction, AuditSeverity, AuthSession, User, UserRole, utcnow
 from app.schemas import LoginIn, LoginOut, MeOut
 from app.security import DUMMY_PIN_HASH, generate_session_token, hash_token, verify_pin_async
 from app.services.audit import write_audit
@@ -16,7 +16,7 @@ router = APIRouter(prefix="/auth", tags=["auth"])
 
 
 @router.post("/login", response_model=LoginOut)
-async def login(body: LoginIn, db: DbSession) -> LoginOut:
+async def login(body: LoginIn, response: Response, db: DbSession) -> LoginOut:
     settings = get_settings()
     now = utcnow()
     user = (
@@ -54,6 +54,14 @@ async def login(body: LoginIn, db: DbSession) -> LoginOut:
     user.locked_until = None
     token = generate_session_token()
     expires_at = now + timedelta(hours=settings.session_ttl_hours)
+    if settings.single_session_per_user and user.role is UserRole.STAFF:
+        # One live login per cashier: signing in on another phone ends the first one.
+        await db.execute(
+            update(AuthSession)
+            .where(AuthSession.user_id == user.id, AuthSession.revoked_at.is_(None))
+            .values(revoked_at=now)
+            .execution_options(synchronize_session=False)
+        )
     db.add(
         AuthSession(
             user_id=user.id,
@@ -64,8 +72,17 @@ async def login(body: LoginIn, db: DbSession) -> LoginOut:
     )
     await db.execute(delete(AuthSession).where(AuthSession.expires_at < now - timedelta(days=7)))
     await db.commit()
+    response.set_cookie(
+        SESSION_COOKIE_NAME,
+        token,
+        max_age=settings.session_ttl_hours * 3600,
+        httponly=True,  # JavaScript cannot read it, so a script injected into the PWA cannot steal it
+        secure=settings.is_production,
+        samesite="strict",
+        path="/api/v1",
+    )
     return LoginOut(
-        token=token,
+        token=token if settings.expose_token_in_body else None,
         expires_at=expires_at,
         user_id=user.id,
         username=user.username,
@@ -90,4 +107,6 @@ async def me(ctx: CurrentAuth) -> MeOut:
 async def logout(ctx: CurrentAuth, db: DbSession) -> Response:
     ctx.session.revoked_at = utcnow()
     await db.commit()
-    return Response(status_code=status.HTTP_204_NO_CONTENT)
+    response = Response(status_code=status.HTTP_204_NO_CONTENT)
+    response.delete_cookie(SESSION_COOKIE_NAME, path="/api/v1")
+    return response
