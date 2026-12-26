@@ -21,7 +21,7 @@ def order_summary(order: Order, staff_name: str) -> dict[str, Any]:
         "order_id": str(order.id),
         "status": order.status.value,
         "payment_method": order.payment_method.value,
-        "order_source": order.order_source.value,
+        "order_source": order.order_source,
         "total_amount_kobo": order.total_amount_kobo,
         "staff_id": str(order.staff_id),
         "staff_name": staff_name,
@@ -41,7 +41,7 @@ def announce_order_created(order: Order, staff_name: str) -> None:
             f"⏳ ₦{format_naira(order.total_amount_kobo)} {METHOD_LABEL[order.payment_method]} needs your confirmation",
             f"From: {who}",
             f"Cashier: {staff_name}",
-            f"Source: {order.order_source.value}",
+            f"Source: {order.order_source}",
         ]
         ref = order.payment_reference or order.offline_transfer_session_id
         if ref:

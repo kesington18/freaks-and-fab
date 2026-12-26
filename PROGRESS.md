@@ -3,7 +3,8 @@
 - [x] **Slice 1:** Database Models (`models.py`), 40x30mm Thermal QR Sticker Generator, Moniepoint Webhook + `paymentSourceInformation` Offline Auto-Reconciliation API
 - [x] **Slice 1.5:** Security hardening (token sessions, DB lockouts, CORS, headers), owner-PIN approvals (spoil / void / manual transfer confirmation), offline pack catalogue, payment-gateway switch
 - [x] **Slice 1.6:** MVP backend: order sources (walk-in / delivery apps), customer name + phone, card and transfer owner-confirmation queue, return-to-shelf voids, HttpOnly-cookie sessions, one login per cashier, live owner feed, Telegram alerts
-- [ ] **Slice 2:** React + TypeScript + Dexie.js Offline PWA Scanner & Offline Transfer Fallback UI
+- [x] **Slice 1.7:** Delivery apps managed in the shop (`order_sources` table), owner admin for menu items and staff, `GET /shifts/current`
+- [x] **Slice 2 (first cut):** React + TypeScript + Dexie.js offline PWA: cashier till (shift, scan, cart, card/transfer/app payments, offline queue, blind close) and owner screens (today + live feed, inbox, orders, labels, setup). **Not yet tried on a real tablet/camera.**
 - [ ] **Slice 3:** Owner Real-Time Dashboard (Live Transfers, Blind Shift Variance Reports, Inventory & Customer CRM)
 
 ## Slice 1 notes
@@ -41,3 +42,12 @@
 - Owner feed: `GET /owner/events` (SSE), `/owner/orders/recent`, `/owner/summary`; Telegram alerts via `TELEGRAM_BOT_TOKEN` + `TELEGRAM_OWNER_CHAT_ID` (`python -m scripts.telegram_chat_id` finds the chat id).
 - Verified: `pytest -q` (25 unit tests) and `python -m tests.smoke_integration` (20 end-to-end checks against PostgreSQL 16, plus a migration run on a Slice 1.5 database).
 - Deferred on purpose: ingredient inventory, device/IP binding of staff, the payment gateway (switch is off), email/push notifications, receipt photos, refunds and discounts, multi-worker live feed.
+
+## Slice 1.7 notes
+- **Existing database?** Run `python -m scripts.migrate_slice_1_7` once (after `migrate_slice_1_6`). It creates `order_sources`, seeds the defaults, and links `orders.order_source` to it.
+- Staff/owner add delivery apps with `POST /pos/order-sources`; the owner can switch any source off. Walk-in and phone orders cannot be switched off.
+- Owner admin: `GET/POST /owner/menu-items`, `GET/POST /owner/staff` (+ `/reset-pin`, `/active`), all PIN-protected where they touch accounts.
+
+## Slice 2 notes (web/)
+- See `web/README.md`. Verified: 14 unit tests (offline queue, money, API client), `tsc` + production build with service worker, and 7 live checks (`web/e2e`) of the app's own API/queue code against the real backend and PostgreSQL.
+- Known limits: nobody has tried the camera scanner, install-to-home-screen or the live feed (SSE) in a real browser yet; no screen to reprint an old batch (the API supports it); no ingredient inventory; no refunds/discounts; login and shift opening need the internet.

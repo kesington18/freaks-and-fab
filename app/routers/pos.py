@@ -19,6 +19,7 @@ from app.models import (
     Expense,
     MenuItem,
     Order,
+    OrderSource,
     OrderItem,
     OrderStatus,
     PaymentMethod,
@@ -33,6 +34,10 @@ from app.schemas import (
     BlindCloseOut,
     CatalogOut,
     CatalogPack,
+    MenuItemOut,
+    OrderSourceCreateIn,
+    OrderSourceOut,
+    ShiftCurrentOut,
     OrderSyncBatchIn,
     OrderSyncBatchOut,
     OrderSyncIn,
@@ -46,9 +51,12 @@ from app.schemas import (
 from app.security import normalize_ng_phone
 from app.services.announce import announce_order_created
 from app.services.audit import write_audit
+from app.services.events import publish
 from app.services.moniepoint_reconciler import reconcile_offline_order
+from app.services.notifier import notify_owner
 from app.services.orders import complete_order, upsert_customer
 from app.services.qr_generator import LabelSpec, QRGenerationError, generate_qr_batch, render_labels_pdf
+from app.services.sources import slugify_code
 
 logger = logging.getLogger(__name__)
 router = APIRouter(prefix="/pos", tags=["pos"])
@@ -82,6 +90,15 @@ async def open_shift(body: ShiftOpenIn, db: DbSession, user: CurrentUser) -> Shi
         await db.rollback()
         raise _conflict("SHIFT_ALREADY_OPEN", "You already have an open shift") from None
     return ShiftOpenOut(shift_id=shift.id, opened_at=shift.opened_at)
+
+
+@shifts_router.get("/current", response_model=ShiftCurrentOut)
+async def current_shift(db: DbSession, user: CurrentUser) -> ShiftCurrentOut:
+    """The caller's open shift. Deliberately returns no expected totals (blind close)."""
+    shift = await _get_open_shift(db, user.id)
+    if shift is None:
+        raise HTTPException(status.HTTP_404_NOT_FOUND, detail={"code": "NO_OPEN_SHIFT", "message": "No open shift"})
+    return ShiftCurrentOut(shift_id=shift.id, opened_at=shift.opened_at, opening_cash_kobo=shift.opening_cash_kobo)
 
 
 @shifts_router.post("/blind-close", response_model=BlindCloseOut)
@@ -260,6 +277,53 @@ async def scan_pack(body: ScanPackRequest, db: DbSession, user: CurrentUser) -> 
     )
 
 
+# =========================================================================== menu & order sources
+@router.get("/menu-items", response_model=list[MenuItemOut])
+async def menu_items(db: DbSession, user: CurrentUser) -> list[MenuItemOut]:
+    rows = (await db.execute(select(MenuItem).where(MenuItem.is_active.is_(True)).order_by(MenuItem.name))).scalars()
+    return [MenuItemOut(id=i.id, code=i.code, name=i.name, price_kobo=i.price_kobo, is_active=i.is_active) for i in rows]
+
+
+@router.get("/order-sources", response_model=list[OrderSourceOut])
+async def order_sources(db: DbSession, user: CurrentUser) -> list[OrderSourceOut]:
+    """Active order sources (walk-in, phone, delivery apps); the tablet caches this list for offline use."""
+    rows = (
+        await db.execute(
+            select(OrderSource).where(OrderSource.is_active.is_(True)).order_by(OrderSource.is_platform, OrderSource.name)
+        )
+    ).scalars()
+    return [OrderSourceOut(code=r.code, name=r.name, is_platform=r.is_platform, is_active=r.is_active) for r in rows]
+
+
+@router.post("/order-sources", response_model=OrderSourceOut, status_code=status.HTTP_201_CREATED)
+async def add_order_source(body: OrderSourceCreateIn, db: DbSession, user: CurrentUser) -> OrderSourceOut:
+    """Staff or owner adds a new delivery app. The owner is notified and can disable it again."""
+    name = " ".join(body.name.split())
+    code = slugify_code(name)
+    if len(code) < 2:
+        raise _conflict("INVALID_NAME", "Use letters or digits in the app name", status.HTTP_422_UNPROCESSABLE_ENTITY)
+    existing = (await db.execute(select(OrderSource).where(OrderSource.code == code))).scalar_one_or_none()
+    if existing is not None:
+        if existing.is_active:
+            raise _conflict("SOURCE_EXISTS", f"{existing.name} is already in the list")
+        raise _conflict("SOURCE_DISABLED", f"{existing.name} was disabled by the owner; ask the owner to enable it")
+    source = OrderSource(id=uuid.uuid4(), code=code, name=name, is_platform=True, added_by_id=user.id)
+    db.add(source)
+    await write_audit(
+        db,
+        action=AuditAction.ORDER_SOURCE_ADDED,
+        severity=AuditSeverity.INFO,
+        actor_user_id=user.id,
+        entity_type="OrderSource",
+        entity_id=source.id,
+        details={"code": code, "name": name, "added_by": user.full_name, "role": user.role.value},
+    )
+    await db.commit()
+    publish("order_source_added", {"code": code, "name": name, "added_by": user.full_name})
+    notify_owner(f"🆕 New delivery app added: {name} (by {user.full_name}). Disable it in the app if it is wrong.")
+    return OrderSourceOut(code=code, name=name, is_platform=True, is_active=True)
+
+
 # =========================================================================== offline catalogue
 CATALOG_LIMIT = 5000
 
@@ -319,6 +383,17 @@ async def _create_order(
     shift = await _find_shift_for(db, staff_id, created_at)
     if shift is None:
         raise OrderRejected("NO_SHIFT_FOR_ORDER", "No shift was open for this staff member at the time of sale")
+
+    source = (
+        await db.execute(select(OrderSource).where(OrderSource.code == payload.order_source))
+    ).scalar_one_or_none()
+    if source is None or not source.is_active:
+        raise OrderRejected("UNKNOWN_SOURCE", f"Order source {payload.order_source} is not in the list")
+    if source.is_platform != (payload.payment_method is PaymentMethod.PLATFORM):
+        raise OrderRejected(
+            "SOURCE_PAYMENT_MISMATCH",
+            "Delivery-app orders must be paid as PLATFORM, and PLATFORM payments need a delivery-app source",
+        )
 
     codes = sorted(item.pack_code for item in payload.items)  # deterministic lock order
     packs = (

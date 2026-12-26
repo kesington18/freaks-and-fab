@@ -29,6 +29,7 @@ from app.database import SessionLocal, engine  # noqa: E402
 from app.main import app  # noqa: E402
 from app.security import compute_hmac_sha512, hash_pin  # noqa: E402
 from app.services import moniepoint_reconciler as rec  # noqa: E402
+from app.services.sources import ensure_default_sources  # noqa: E402
 
 FAKE_CREDITS: list[dict] = []
 KNOWN: dict[str, dict] = {}  # every credit Monnify "knows", for the transaction-status endpoint
@@ -77,6 +78,7 @@ async def main() -> None:
             m.User(id=staff4_id, username="dina", full_name="Dina", role=m.UserRole.STAFF, pin_hash=hash_pin("4444")),
             m.MenuItem(id=item_id, code="JOL", name="Jollof Rice & Chicken", price_kobo=150000),
         ])
+        await ensure_default_sources(db)
         await db.commit()
 
     # audit_logs immutability (DB trigger)
@@ -334,7 +336,7 @@ async def main() -> None:
         assert r["status"] == "COMPLETED", r
         async with SessionLocal() as db:
             o = (await db.execute(select(m.Order).where(m.Order.client_event_id == "evt-cust-0001"))).scalar_one()
-            assert o.customer_name == "Mama Ngozi" and o.customer_id is None and o.order_source is m.OrderSource.WALK_IN
+            assert o.customer_name == "Mama Ngozi" and o.customer_id is None and o.order_source == "WALK_IN"
         await sync(H_BOLA, order("evt-cust-0002", [codes[12]], "CASH", customer_name="Tunde A", customer_phone="08031234567"))
         await sync(H_BOLA, order("evt-cust-0003", [codes[13]], "CASH", customer_name="Someone Else", customer_phone="+2348031234567"))
         async with SessionLocal() as db:
@@ -344,13 +346,15 @@ async def main() -> None:
         # delivery-app orders: PLATFORM payment, app order number required, completes at once
         r = (await sync(H_BOLA, order("evt-app-0001", [codes[14]], "PLATFORM", order_source="CHOWDECK", external_order_ref="CHD-48291", customer_name="Chowdeck customer")))[0]
         assert r["status"] == "COMPLETED", r
-        for event, method, extra in (
-            ("evt-app-0002", "PLATFORM", {"order_source": "CHOWDECK"}),  # no app order number
-            ("evt-app-0003", "CASH", {"order_source": "GLOVO"}),  # app source must be paid by the platform
-            ("evt-app-0004", "PLATFORM", {"order_source": "WALK_IN", "external_order_ref": "x1"}),  # PLATFORM needs an app source
+        for event, method, extra, expected in (
+            ("evt-app-0002", "PLATFORM", {"order_source": "CHOWDECK"}, "INVALID_PAYLOAD"),  # no app order number
+            ("evt-app-0003", "CASH", {"order_source": "GLOVO"}, "SOURCE_PAYMENT_MISMATCH"),  # an app order cannot be paid in cash
+            ("evt-app-0004", "PLATFORM", {"order_source": "WALK_IN", "external_order_ref": "x1"}, "SOURCE_PAYMENT_MISMATCH"),
+            ("evt-app-0005", "CASH", {"order_source": "NOPE_APP"}, "UNKNOWN_SOURCE"),
+            ("evt-app-0006", "CASH", {"order_source": "OWN_DELIVERY"}, "UNKNOWN_SOURCE"),  # retired option
         ):
             r = (await sync(H_BOLA, order(event, [codes[15]], method, **extra)))[0]
-            assert r["outcome"] == "REJECTED" and r["error_code"] == "INVALID_PAYLOAD", (event, r)
+            assert r["outcome"] == "REJECTED" and r["error_code"] == expected, (event, r)
 
         # card: terminal approval code required, then it waits for the owner
         r = (await sync(H_BOLA, order("evt-card-0001", [codes[15]], "POS_CARD")))[0]
@@ -426,8 +430,25 @@ async def main() -> None:
         await c.post(f"/owner/orders/{r['order_id']}/void", json={"owner_pin": "9999", "reason": "walked out"}, headers=H_BOLA)
         await asyncio.sleep(0.2)
         assert len(sent) == 2 and "voided" in sent[1] and "walked out" in sent[1], sent
+        # a cashier adds a new delivery app: allowed, the owner is told, the owner can switch it off
+        r = await c.post("/pos/order-sources", json={"name": "Food  Co"}, headers=H_BOLA)
+        assert r.status_code == 201 and r.json()["code"] == "FOOD_CO" and r.json()["is_platform"], r.text
+        await asyncio.sleep(0.2)
+        assert any("New delivery app added: Food Co" in t and "Bola" in t for t in sent), sent
+        assert (await c.post("/pos/order-sources", json={"name": "food co"}, headers=H_ADA)).status_code == 409
+        names = {s["code"] for s in (await c.get("/pos/order-sources", headers=H_ADA)).json()}
+        assert {"WALK_IN", "PHONE_ORDER", "CHOWDECK", "GLOVO", "FOOD_CO"} <= names and "OWN_DELIVERY" not in names and "OTHER_APP" not in names, names
+        r = (await sync(H_BOLA, order("evt-app-0007", [codes[22]], "PLATFORM", order_source="FOOD_CO", external_order_ref="FC-1")))[0]
+        assert r["status"] == "COMPLETED", r
+        assert (await c.post("/owner/order-sources/FOOD_CO/active", json={"active": False}, headers=H_BOLA)).status_code == 403
+        assert (await c.post("/owner/order-sources/WALK_IN/active", json={"active": False}, headers=H_OWNER)).status_code == 409
+        assert (await c.post("/owner/order-sources/FOOD_CO/active", json={"active": False}, headers=H_OWNER)).status_code == 200
+        r = (await sync(H_BOLA, order("evt-app-0008", [codes[23]], "PLATFORM", order_source="FOOD_CO", external_order_ref="FC-2")))[0]
+        assert r["error_code"] == "UNKNOWN_SOURCE", r
+        assert (await c.post("/pos/order-sources", json={"name": "Food Co"}, headers=H_BOLA)).json()["detail"]["code"] == "SOURCE_DISABLED"
+        assert (await c.post("/owner/order-sources/FOOD_CO/active", json={"active": True}, headers=H_OWNER)).status_code == 200
         os.environ.pop("TELEGRAM_BOT_TOKEN"); os.environ.pop("TELEGRAM_OWNER_CHAT_ID"); get_settings.cache_clear()
-        print("ok  Telegram alerts for waiting payments and voids")
+        print("ok  Telegram alerts for waiting payments and voids; delivery apps added by staff, switched off by the owner")
 
         # cookie sessions: HttpOnly cookie for the PWA, CSRF header required, logout clears it
         async with httpx.AsyncClient(transport=transport, base_url="http://t/api/v1") as cc:
@@ -459,6 +480,42 @@ async def main() -> None:
         assert got == printed and not cat["truncated"] and codes[1] not in got and codes[8] not in got, (got, printed)
         assert all(p["menu_item_name"] == "Jollof Rice & Chicken" and p["price_kobo"] == 150000 for p in cat["packs"])
         print("ok  offline catalogue lists exactly the PRINTED packs")
+
+        # ------------------------------------------------------------------ owner admin: shift view, menu, staff
+        cur = (await c.get("/shifts/current", headers=H_ADA)).json()
+        assert cur["opening_cash_kobo"] == 500000 and set(cur) == {"shift_id", "opened_at", "opening_cash_kobo"}, cur  # still blind
+        assert (await c.get("/shifts/current", headers=H_CARL)).status_code == 404
+
+        r = await c.post("/owner/menu-items", json={"code": "ric", "name": "Fried Rice", "price_kobo": 200000}, headers=H_OWNER)
+        assert r.status_code == 201 and r.json()["code"] == "RIC", r.text
+        ric_id = r.json()["id"]
+        assert (await c.post("/owner/menu-items", json={"code": "RIC", "name": "Dup", "price_kobo": 1}, headers=H_OWNER)).status_code == 409
+        assert (await c.post("/owner/menu-items", json={"code": "XYZ", "name": "Nope", "price_kobo": 1}, headers=H_ADA)).status_code == 403
+        assert (await c.post(f"/owner/menu-items/{ric_id}", json={"price_kobo": 220000}, headers=H_OWNER)).json()["price_kobo"] == 220000
+        assert {i["code"] for i in (await c.get("/pos/menu-items", headers=H_ADA)).json()} == {"JOL", "RIC"}
+        rb = await c.post("/pos/qr-batches", json={"menu_item_id": ric_id, "quantity": 2}, headers=H_OWNER)
+        assert rb.status_code == 201
+        async with SessionLocal() as db:
+            ric_prices = set((await db.execute(select(m.QRPack.price_kobo).where(m.QRPack.code.like("RIC-%")))).scalars())
+        assert ric_prices == {220000}, ric_prices  # new price applies to packs printed after the change
+
+        assert (await c.post("/owner/staff", json={"username": "eve", "full_name": "Eve", "pin": "5827", "owner_pin": "9999"}, headers=H_ADA)).status_code == 403
+        assert (await c.post("/owner/staff", json={"username": "eve", "full_name": "Eve", "pin": "5827", "owner_pin": "0000"}, headers=H_OWNER)).status_code == 403
+        assert (await c.post("/owner/staff", json={"username": "eve", "full_name": "Eve", "pin": "1234", "owner_pin": "9999"}, headers=H_OWNER)).json()["detail"]["code"] == "WEAK_PIN"
+        assert (await c.post("/owner/staff", json={"username": "eve", "full_name": "Eve", "pin": "5827", "owner_pin": "9999"}, headers=H_OWNER)).status_code == 201
+        assert (await c.post("/owner/staff", json={"username": "eve", "full_name": "Eve 2", "pin": "5827", "owner_pin": "9999"}, headers=H_OWNER)).status_code == 409
+        H_EVE = await login("eve", "5827")
+        eve_id = next(s["id"] for s in (await c.get("/owner/staff", headers=H_OWNER)).json() if s["username"] == "eve")
+        r = await c.post(f"/owner/staff/{eve_id}/reset-pin", json={"new_pin": "7391", "owner_pin": "9999"}, headers=H_OWNER)
+        assert r.status_code == 200, r.text
+        assert (await c.get("/auth/me", headers=H_EVE)).status_code == 401  # old session ended
+        H_EVE = await login("eve", "7391")
+        assert (await c.post(f"/owner/staff/{eve_id}/active", json={"active": False, "owner_pin": "9999"}, headers=H_OWNER)).status_code == 200
+        assert (await c.get("/auth/me", headers=H_EVE)).status_code == 401
+        assert (await c.post("/auth/login", json={"username": "eve", "pin": "7391"})).status_code == 401  # deactivated
+        assert (await c.post(f"/owner/staff/{owner_id}/active", json={"active": False, "owner_pin": "9999"}, headers=H_OWNER)).status_code == 404  # owners are not managed here
+        assert await count(m.AuditLog, m.AuditLog.action.in_([m.AuditAction.STAFF_CREATED, m.AuditAction.STAFF_UPDATED])) == 3
+        print("ok  shift view stays blind; menu items and new prices; staff create / reset PIN / deactivate with owner PIN")
 
         # ------------------------------------------------------------------ hardening
         pre = await c.options("/pos/scan-pack", headers={"Origin": "http://localhost:5173", "Access-Control-Request-Method": "POST", "Access-Control-Request-Headers": "authorization,content-type"})
@@ -495,6 +552,7 @@ async def main() -> None:
         assert (await c.get("/pos/packs/catalog", headers=H_ADA)).status_code == 401  # sessions end with the shift
         H_ADA2 = await login("ada", "1111")
         assert (await c.post("/shifts/blind-close", json={"physical_cash_kobo": 0, "physical_pack_count": 0}, headers=H_ADA2)).status_code == 404
+        assert (await c.get("/shifts/current", headers=H_ADA2)).status_code == 404
         print("ok  blind close: variances after blind input, sessions revoked:", out)
     print("\nALL SMOKE CHECKS PASSED")
     await rec.close_moniepoint_client()

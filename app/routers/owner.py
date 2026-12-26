@@ -21,7 +21,9 @@ from app.deps import CurrentUser, DbSession, OwnerUser
 from app.models import (
     AuditAction,
     AuditSeverity,
+    AuthSession,
     Customer,
+    MenuItem,
     Order,
     OrderItem,
     OrderSource,
@@ -31,6 +33,7 @@ from app.models import (
     QRPack,
     QRPackStatus,
     User,
+    UserRole,
     VerificationSource,
     lock_pack_by_code,
     lock_row,
@@ -38,6 +41,15 @@ from app.models import (
 )
 from app.schemas import (
     ConfirmTransferIn,
+    MenuItemCreateIn,
+    MenuItemOut,
+    MenuItemUpdateIn,
+    OrderSourceActiveIn,
+    OrderSourceOut,
+    StaffActiveIn,
+    StaffCreateIn,
+    StaffOut,
+    StaffResetPinIn,
     OverrideResult,
     PendingPaymentOut,
     PendingPaymentsOut,
@@ -54,6 +66,7 @@ from app.services.notifier import notify_owner
 from app.services.orders import adjust_shift_unverified_total, complete_order
 from app.services.overrides import verify_owner_override
 from app.services.qr_generator import format_naira
+from app.security import hash_pin
 
 router = APIRouter(prefix="/owner", tags=["owner"])
 
@@ -127,7 +140,7 @@ async def recent_orders(
     db: DbSession,
     owner: OwnerUser,
     limit: int = Query(default=50, ge=1, le=200),
-    source: OrderSource | None = None,
+    source: str | None = Query(default=None, pattern=r"^[A-Z0-9_]{2,32}$"),
     order_status: OrderStatus | None = Query(default=None, alias="status"),
 ) -> list[RecentOrderOut]:
     """Latest orders of every kind (cash, card, transfer, delivery app) for the owner's feed."""
@@ -204,7 +217,7 @@ async def daily_summary(db: DbSession, owner: OwnerUser, day: date | None = None
             out.completed_orders += orders
             out.completed_total_kobo += total
             by_method[method.value] += total
-            by_source[source.value] += total
+            by_source[source] += total
         elif order_status is OrderStatus.VOIDED:
             out.voided_orders += orders
         else:
@@ -418,3 +431,166 @@ async def spoil_pack(code: str, body: SpoilPackIn, db: DbSession, user: CurrentU
     publish("pack_spoiled", {"code": pack.code, "by": user.full_name})
     notify_owner(f"🗑 Pack {pack.code} marked spoiled by {user.full_name} — reason: {body.reason}")
     return OverrideResult(pack_code=pack.code, status=pack.status.value, approved_by_owner_id=approver.id)
+
+
+# --------------------------------------------------------------------------- delivery apps (owner side)
+@router.get("/order-sources", response_model=list[OrderSourceOut])
+async def all_order_sources(db: DbSession, owner: OwnerUser) -> list[OrderSourceOut]:
+    """Every source including disabled ones, so the owner can switch an app back on."""
+    rows = (await db.execute(select(OrderSource).order_by(OrderSource.is_platform, OrderSource.name))).scalars()
+    return [OrderSourceOut(code=r.code, name=r.name, is_platform=r.is_platform, is_active=r.is_active) for r in rows]
+
+
+@router.post("/order-sources/{code}/active", response_model=OrderSourceOut)
+async def set_order_source_active(code: str, body: OrderSourceActiveIn, db: DbSession, owner: OwnerUser) -> OrderSourceOut:
+    source = (await db.execute(select(OrderSource).where(OrderSource.code == code.upper()))).scalar_one_or_none()
+    if source is None:
+        raise _err(status.HTTP_404_NOT_FOUND, "SOURCE_NOT_FOUND", "Unknown order source")
+    if source.code in ("WALK_IN", "PHONE_ORDER") and not body.active:
+        raise _err(status.HTTP_409_CONFLICT, "SOURCE_REQUIRED", "Walk-in and phone orders cannot be disabled")
+    source.is_active = body.active
+    await write_audit(
+        db,
+        action=AuditAction.ORDER_SOURCE_ADDED,
+        severity=AuditSeverity.INFO,
+        actor_user_id=owner.id,
+        entity_type="OrderSource",
+        entity_id=source.id,
+        details={"code": source.code, "is_active": body.active, "changed_by": owner.full_name},
+    )
+    await db.commit()
+    return OrderSourceOut(code=source.code, name=source.name, is_platform=source.is_platform, is_active=source.is_active)
+
+
+# --------------------------------------------------------------------------- menu items
+def _menu_out(i: MenuItem) -> MenuItemOut:
+    return MenuItemOut(id=i.id, code=i.code, name=i.name, price_kobo=i.price_kobo, is_active=i.is_active)
+
+
+@router.get("/menu-items", response_model=list[MenuItemOut])
+async def all_menu_items(db: DbSession, owner: OwnerUser) -> list[MenuItemOut]:
+    return [_menu_out(i) for i in (await db.execute(select(MenuItem).order_by(MenuItem.name))).scalars()]
+
+
+@router.post("/menu-items", response_model=MenuItemOut, status_code=status.HTTP_201_CREATED)
+async def create_menu_item(body: MenuItemCreateIn, db: DbSession, owner: OwnerUser) -> MenuItemOut:
+    code = body.code.upper()
+    if (await db.execute(select(MenuItem.id).where(MenuItem.code == code))).first() is not None:
+        raise _err(status.HTTP_409_CONFLICT, "CODE_EXISTS", f"Code {code} is already used")
+    item = MenuItem(id=uuid.uuid4(), code=code, name=body.name.strip(), price_kobo=body.price_kobo)
+    db.add(item)
+    await write_audit(
+        db, action=AuditAction.MENU_ITEM_CHANGED, severity=AuditSeverity.INFO, actor_user_id=owner.id,
+        entity_type="MenuItem", entity_id=item.id, details={"created": True, "code": code, "price_kobo": body.price_kobo},
+    )
+    await db.commit()
+    return _menu_out(item)
+
+
+@router.post("/menu-items/{item_id}", response_model=MenuItemOut)
+async def update_menu_item(item_id: uuid.UUID, body: MenuItemUpdateIn, db: DbSession, owner: OwnerUser) -> MenuItemOut:
+    """Rename, re-price or hide an item. A new price only applies to packs printed afterwards."""
+    item = await lock_row(db, MenuItem, item_id)
+    if item is None:
+        raise _err(status.HTTP_404_NOT_FOUND, "ITEM_NOT_FOUND", "Unknown menu item")
+    changes = body.model_dump(exclude_none=True)
+    before = {k: getattr(item, k) for k in changes}
+    for key, value in changes.items():
+        setattr(item, key, value.strip() if isinstance(value, str) else value)
+    await write_audit(
+        db, action=AuditAction.MENU_ITEM_CHANGED, severity=AuditSeverity.INFO, actor_user_id=owner.id,
+        entity_type="MenuItem", entity_id=item.id, details={"before": before, "after": changes},
+    )
+    await db.commit()
+    return _menu_out(item)
+
+
+# --------------------------------------------------------------------------- staff management (owner PIN)
+def _is_weak_pin(pin: str) -> bool:
+    digits = [int(d) for d in pin]
+    steps = {b - a for a, b in zip(digits, digits[1:])}
+    return len(set(pin)) == 1 or steps in ({1}, {-1})  # 0000, 1111, 1234, 4321
+
+
+def _staff_out(u: User, now: object) -> StaffOut:
+    return StaffOut(
+        id=u.id, username=u.username, full_name=u.full_name, role=u.role, is_active=u.is_active,
+        locked=u.locked_until is not None and u.locked_until > now,  # type: ignore[operator]
+    )
+
+
+@router.get("/staff", response_model=list[StaffOut])
+async def list_staff(db: DbSession, owner: OwnerUser) -> list[StaffOut]:
+    now = utcnow()
+    return [_staff_out(u, now) for u in (await db.execute(select(User).order_by(User.role, User.username))).scalars()]
+
+
+@router.post("/staff", response_model=StaffOut, status_code=status.HTTP_201_CREATED)
+async def create_staff(body: StaffCreateIn, db: DbSession, owner: OwnerUser) -> StaffOut:
+    """Create a CASHIER account (never an owner). Needs the owner's PIN."""
+    approver = await verify_owner_override(db, owner, body.owner_pin)
+    if _is_weak_pin(body.pin):
+        raise _err(status.HTTP_422_UNPROCESSABLE_ENTITY, "WEAK_PIN", "Choose a PIN that is not repeated or in sequence")
+    if (await db.execute(select(User.id).where(User.username == body.username))).first() is not None:
+        raise _err(status.HTTP_409_CONFLICT, "USERNAME_TAKEN", "That username is taken")
+    user = User(id=uuid.uuid4(), username=body.username, full_name=body.full_name.strip(), role=UserRole.STAFF, pin_hash=hash_pin(body.pin))
+    db.add(user)
+    await write_audit(
+        db, action=AuditAction.STAFF_CREATED, severity=AuditSeverity.WARNING, actor_user_id=owner.id,
+        approved_by_owner_id=approver.id, entity_type="User", entity_id=user.id,
+        details={"username": user.username, "full_name": user.full_name},
+    )
+    await db.commit()
+    return _staff_out(user, utcnow())
+
+
+async def _get_staff(db: DbSession, staff_id: uuid.UUID) -> User:
+    user = await lock_row(db, User, staff_id)
+    if user is None or user.role is not UserRole.STAFF:
+        raise _err(status.HTTP_404_NOT_FOUND, "STAFF_NOT_FOUND", "Unknown cashier")
+    return user
+
+
+@router.post("/staff/{staff_id}/reset-pin", response_model=StaffOut)
+async def reset_staff_pin(staff_id: uuid.UUID, body: StaffResetPinIn, db: DbSession, owner: OwnerUser) -> StaffOut:
+    """New PIN for a cashier: also unlocks the account and ends their sessions."""
+    approver = await verify_owner_override(db, owner, body.owner_pin)
+    if _is_weak_pin(body.new_pin):
+        raise _err(status.HTTP_422_UNPROCESSABLE_ENTITY, "WEAK_PIN", "Choose a PIN that is not repeated or in sequence")
+    user = await _get_staff(db, staff_id)
+    now = utcnow()
+    user.pin_hash = hash_pin(body.new_pin)
+    user.failed_pin_attempts = 0
+    user.locked_until = None
+    user.override_failed_attempts = 0
+    user.override_locked_until = None
+    await db.execute(
+        update(AuthSession).where(AuthSession.user_id == user.id, AuthSession.revoked_at.is_(None)).values(revoked_at=now)
+        .execution_options(synchronize_session=False)
+    )
+    await write_audit(
+        db, action=AuditAction.STAFF_UPDATED, severity=AuditSeverity.WARNING, actor_user_id=owner.id,
+        approved_by_owner_id=approver.id, entity_type="User", entity_id=user.id, details={"change": "pin_reset"},
+    )
+    await db.commit()
+    return _staff_out(user, now)
+
+
+@router.post("/staff/{staff_id}/active", response_model=StaffOut)
+async def set_staff_active(staff_id: uuid.UUID, body: StaffActiveIn, db: DbSession, owner: OwnerUser) -> StaffOut:
+    """Deactivate (or re-activate) a cashier. Deactivating ends their sessions at once."""
+    approver = await verify_owner_override(db, owner, body.owner_pin)
+    user = await _get_staff(db, staff_id)
+    now = utcnow()
+    user.is_active = body.active
+    if not body.active:
+        await db.execute(
+            update(AuthSession).where(AuthSession.user_id == user.id, AuthSession.revoked_at.is_(None)).values(revoked_at=now)
+            .execution_options(synchronize_session=False)
+        )
+    await write_audit(
+        db, action=AuditAction.STAFF_UPDATED, severity=AuditSeverity.WARNING, actor_user_id=owner.id,
+        approved_by_owner_id=approver.id, entity_type="User", entity_id=user.id, details={"is_active": body.active},
+    )
+    await db.commit()
+    return _staff_out(user, now)

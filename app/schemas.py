@@ -6,7 +6,7 @@ from typing import Any, Literal, Self
 
 from pydantic import AwareDatetime, BaseModel, ConfigDict, Field, field_validator, model_validator
 
-from app.models import PLATFORM_SOURCES, OrderSource, OrderStatus, PaymentMethod, QRPackStatus, UserRole
+from app.models import OrderStatus, PaymentMethod, QRPackStatus, UserRole
 
 
 # ------------------------------------------------------------------ scan
@@ -41,6 +41,11 @@ class OrderSyncItem(BaseModel):
 class OrderSyncIn(BaseModel):
     model_config = ConfigDict(extra="ignore", str_strip_whitespace=True)
 
+    @field_validator("order_source", mode="before")
+    @classmethod
+    def _upper_source(cls, v: Any) -> Any:
+        return v.strip().upper() if isinstance(v, str) else v
+
     client_event_id: str = Field(min_length=8, max_length=64, pattern=r"^[A-Za-z0-9_\-:.]+$")
     payment_method: PaymentMethod
     total_amount_kobo: int = Field(gt=0)
@@ -51,7 +56,7 @@ class OrderSyncIn(BaseModel):
     offline_sender_name: str | None = Field(default=None, max_length=120)
     offline_transfer_session_id: str | None = Field(default=None, max_length=64)
     payment_reference: str | None = Field(default=None, max_length=64)  # card terminal approval code
-    order_source: OrderSource = OrderSource.WALK_IN
+    order_source: str = Field(default="WALK_IN", pattern=r"^[A-Z0-9_]{2,32}$")
     external_order_ref: str | None = Field(default=None, max_length=64)  # delivery app's order number
     customer_name: str | None = Field(default=None, max_length=120)
 
@@ -62,14 +67,11 @@ class OrderSyncIn(BaseModel):
             raise ValueError("duplicate pack_code in order")
         method = self.payment_method
 
+        # Whether the source really is a delivery app is checked against the order_sources table at sync.
         if method is PaymentMethod.PLATFORM:
-            if self.order_source not in PLATFORM_SOURCES:
-                raise ValueError("payment_method PLATFORM needs a delivery-app order_source (e.g. CHOWDECK)")
             if not self.external_order_ref:
                 raise ValueError("delivery-app orders require external_order_ref (the app's order number)")
         else:
-            if self.order_source in PLATFORM_SOURCES:
-                raise ValueError("delivery-app orders must use payment_method PLATFORM")
             self.external_order_ref = None
 
         if method is PaymentMethod.BANK_TRANSFER:
@@ -198,7 +200,7 @@ class PendingPaymentOut(BaseModel):
     order_id: uuid.UUID
     status: OrderStatus
     payment_method: PaymentMethod
-    order_source: OrderSource
+    order_source: str
     total_amount_kobo: int
     staff_id: uuid.UUID
     staff_name: str
@@ -225,7 +227,7 @@ class RecentOrderOut(BaseModel):
     created_at: datetime
     status: OrderStatus
     payment_method: PaymentMethod
-    order_source: OrderSource
+    order_source: str
     total_amount_kobo: int
     staff_name: str
     customer_name: str | None
@@ -238,7 +240,7 @@ class RecentOrderOut(BaseModel):
 
 class SummaryRow(BaseModel):
     payment_method: PaymentMethod
-    order_source: OrderSource
+    order_source: str
     status: OrderStatus
     orders: int
     total_kobo: int
@@ -276,3 +278,68 @@ class CatalogOut(BaseModel):
     generated_at: datetime
     truncated: bool
     packs: list[CatalogPack]
+
+
+# ------------------------------------------------------------------ order sources, menu, staff, current shift
+class OrderSourceOut(BaseModel):
+    code: str
+    name: str
+    is_platform: bool
+    is_active: bool
+
+
+class OrderSourceCreateIn(BaseModel):
+    name: str = Field(min_length=2, max_length=40)
+
+
+class OrderSourceActiveIn(BaseModel):
+    active: bool
+
+
+class ShiftCurrentOut(BaseModel):
+    shift_id: uuid.UUID
+    opened_at: datetime
+    opening_cash_kobo: int
+
+
+class MenuItemOut(BaseModel):
+    id: uuid.UUID
+    code: str
+    name: str
+    price_kobo: int
+    is_active: bool
+
+
+class MenuItemCreateIn(BaseModel):
+    code: str = Field(pattern=r"^[A-Za-z]{2,8}$")
+    name: str = Field(min_length=2, max_length=120)
+    price_kobo: int = Field(gt=0)
+
+
+class MenuItemUpdateIn(BaseModel):
+    name: str | None = Field(default=None, min_length=2, max_length=120)
+    price_kobo: int | None = Field(default=None, gt=0)
+    is_active: bool | None = None
+
+
+class StaffOut(BaseModel):
+    id: uuid.UUID
+    username: str
+    full_name: str
+    role: UserRole
+    is_active: bool
+    locked: bool
+
+
+class StaffCreateIn(OwnerPinIn):
+    username: str = Field(pattern=r"^[a-z0-9._-]{3,32}$")
+    full_name: str = Field(min_length=2, max_length=120)
+    pin: str = Field(pattern=r"^\d{4}$")
+
+
+class StaffResetPinIn(OwnerPinIn):
+    new_pin: str = Field(pattern=r"^\d{4}$")
+
+
+class StaffActiveIn(OwnerPinIn):
+    active: bool

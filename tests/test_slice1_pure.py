@@ -30,8 +30,9 @@ from app.services.moniepoint_reconciler import (
 )
 from pydantic import ValidationError
 
-from app.models import OrderSource
 from app.schemas import OrderSyncIn
+from scripts.inspect_transaction import REDACTED, redact_sensitive
+from app.services.sources import slugify_code
 from app.services.qr_generator import LabelSpec, format_naira, make_serial, render_labels_pdf
 
 
@@ -154,7 +155,7 @@ def test_schema_compiles_for_postgres() -> None:
     names = {t.name for t in Base.metadata.sorted_tables}
     assert names == {
         "users", "shift_sessions", "menu_items", "inventory_items", "qr_batches", "qr_packs", "customers",
-        "orders", "order_items", "payment_transactions", "expenses", "audit_logs", "auth_sessions",
+        "orders", "order_items", "payment_transactions", "expenses", "audit_logs", "auth_sessions", "order_sources",
     }
 
 
@@ -204,14 +205,13 @@ def _payload(method: str, **extra: object) -> dict:
 def test_order_payload_rules() -> None:
     ok = OrderSyncIn.model_validate(_payload("CASH", customer_name="  ", customer_phone="", payment_reference="zzz", external_order_ref="x"))
     assert ok.customer_name is None and ok.customer_phone is None and ok.payment_reference is None and ok.external_order_ref is None
-    assert ok.order_source is OrderSource.WALK_IN
+    assert ok.order_source == "WALK_IN"
     # delivery apps
-    app_order = OrderSyncIn.model_validate(_payload("PLATFORM", order_source="GLOVO", external_order_ref="G-1"))
-    assert app_order.order_source is OrderSource.GLOVO
+    app_order = OrderSyncIn.model_validate(_payload("PLATFORM", order_source="glovo", external_order_ref="G-1"))
+    assert app_order.order_source == "GLOVO"  # normalised; whether it is a delivery app is checked against the table
     for bad in (
         _payload("PLATFORM", order_source="CHOWDECK"),
-        _payload("PLATFORM", order_source="WALK_IN", external_order_ref="a"),
-        _payload("CASH", order_source="CHOWDECK", external_order_ref="a"),
+        _payload("PLATFORM", order_source="not valid!"),
         _payload("POS_CARD"),
         _payload("BANK_TRANSFER"),
         _payload("BANK_TRANSFER", is_offline=True, offline_transfer_session_id="123456"),  # session id alone is not enough
@@ -221,3 +221,23 @@ def test_order_payload_rules() -> None:
     # transfer: sender name is enough, session id optional, empty session id becomes None
     t = OrderSyncIn.model_validate(_payload("BANK_TRANSFER", offline_sender_name="Ade", offline_transfer_session_id=""))
     assert t.offline_sender_name == "Ade" and t.offline_transfer_session_id is None
+
+
+def test_inspection_output_redacts_card_tokens() -> None:
+    fake = "not-a-real-token"  # placeholder only; never a real credential
+    body = {
+        "transactionReference": "MNFY|1",
+        "cardDetails": {"cardToken": fake, "last4": "1234", "authorizationToken": fake},
+        "items": [{"accessToken": fake, "amountPaid": 100}],
+        "tokenized": True,
+    }
+    out = redact_sensitive(body)
+    assert out["cardDetails"] == {"cardToken": REDACTED, "last4": "1234", "authorizationToken": REDACTED}
+    assert out["items"] == [{"accessToken": REDACTED, "amountPaid": 100}]
+    assert out["tokenized"] is True and out["transactionReference"] == "MNFY|1"  # useful fields survive
+    assert fake not in repr(out) and fake in repr(body)  # input is not mutated
+
+
+def test_source_code_slug() -> None:
+    assert slugify_code("Food Co!") == "FOOD_CO" and slugify_code("  bolt   food ") == "BOLT_FOOD"
+    assert slugify_code("!!") == "" and len(slugify_code("x" * 80)) == 32

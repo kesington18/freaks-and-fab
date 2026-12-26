@@ -75,23 +75,6 @@ class PaymentMethod(enum.StrEnum):
     PLATFORM = "PLATFORM"  # paid by a delivery app, settled to the shop by the platform later
 
 
-class OrderSource(enum.StrEnum):
-    WALK_IN = "WALK_IN"
-    PHONE_ORDER = "PHONE_ORDER"
-    OWN_DELIVERY = "OWN_DELIVERY"
-    CHOWDECK = "CHOWDECK"
-    GLOVO = "GLOVO"
-    BOLT_FOOD = "BOLT_FOOD"
-    JUMIA_FOOD = "JUMIA_FOOD"
-    OTHER_APP = "OTHER_APP"
-
-
-# Sources where a delivery platform collects the customer's money.
-PLATFORM_SOURCES = frozenset(
-    {OrderSource.CHOWDECK, OrderSource.GLOVO, OrderSource.BOLT_FOOD, OrderSource.JUMIA_FOOD, OrderSource.OTHER_APP}
-)
-
-
 class OrderStatus(enum.StrEnum):
     PENDING_PAYMENT = "PENDING_PAYMENT"
     PENDING_SYNC_VERIFICATION = "PENDING_SYNC_VERIFICATION"
@@ -129,6 +112,10 @@ class AuditAction(enum.StrEnum):
     OWNER_PIN_FAILED = "OWNER_PIN_FAILED"
     TRANSFER_MANUALLY_CONFIRMED = "TRANSFER_MANUALLY_CONFIRMED"
     LOGIN_LOCKED_OUT = "LOGIN_LOCKED_OUT"
+    ORDER_SOURCE_ADDED = "ORDER_SOURCE_ADDED"
+    STAFF_CREATED = "STAFF_CREATED"
+    STAFF_UPDATED = "STAFF_UPDATED"
+    MENU_ITEM_CHANGED = "MENU_ITEM_CHANGED"
 
 
 def _enum(enum_cls: type[enum.Enum], name: str) -> SAEnum:
@@ -242,6 +229,19 @@ class ShiftSession(IdMixin, TimestampMixin, Base):
     has_pack_variance: Mapped[bool] = mapped_column(Boolean, default=False, server_default=false())
     has_unverified_transfers: Mapped[bool] = mapped_column(Boolean, default=False, server_default=false())
     notes: Mapped[str | None] = mapped_column(Text)
+
+
+# --------------------------------------------------------------------------- order sources
+class OrderSource(IdMixin, TimestampMixin, Base):
+    """Where an order comes from: walk-in, phone, or a delivery app. Staff/owner can add apps in the shop."""
+
+    __tablename__ = "order_sources"
+
+    code: Mapped[str] = mapped_column(String(32), unique=True)  # e.g. CHOWDECK
+    name: Mapped[str] = mapped_column(String(60))
+    is_platform: Mapped[bool] = mapped_column(Boolean, default=False, server_default=false())  # paid by the app
+    is_active: Mapped[bool] = mapped_column(Boolean, default=True, server_default=true())
+    added_by_id: Mapped[uuid.UUID | None] = mapped_column(ForeignKey("users.id"))
 
 
 # --------------------------------------------------------------------------- catalogue & stock
@@ -363,8 +363,8 @@ class Order(IdMixin, TimestampMixin, Base):
     offline_sender_name: Mapped[str | None] = mapped_column(String(120))  # bank transfers: sender's account name
     offline_transfer_session_id: Mapped[str | None] = mapped_column(String(64))  # optional NIP session digits
     payment_reference: Mapped[str | None] = mapped_column(String(64))  # card: terminal approval code
-    order_source: Mapped[OrderSource] = mapped_column(
-        _enum(OrderSource, "order_source"), default=OrderSource.WALK_IN, server_default="WALK_IN", index=True
+    order_source: Mapped[str] = mapped_column(
+        String(32), ForeignKey("order_sources.code"), default="WALK_IN", server_default="WALK_IN", index=True
     )
     external_order_ref: Mapped[str | None] = mapped_column(String(64))  # the delivery app's own order number
     customer_name: Mapped[str | None] = mapped_column(String(120))  # optional; blank = walk-in

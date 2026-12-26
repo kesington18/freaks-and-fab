@@ -1,0 +1,21 @@
+import React from 'react'
+import ReactDOM from 'react-dom/client'
+import { BrowserRouter } from 'react-router-dom'
+import { registerSW } from 'virtual:pwa-register'
+import { App } from './App'
+import { SessionProvider } from './lib/session'
+import './index.css'
+
+registerSW({ immediate: true }) // installs the offline app shell
+// Ask the browser not to delete saved sales when storage runs low.
+void navigator.storage?.persist?.()
+
+ReactDOM.createRoot(document.getElementById('root')!).render(
+  <React.StrictMode>
+    <BrowserRouter>
+      <SessionProvider>
+        <App />
+      </SessionProvider>
+    </BrowserRouter>
+  </React.StrictMode>,
+)

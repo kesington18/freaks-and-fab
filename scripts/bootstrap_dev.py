@@ -15,6 +15,7 @@ from sqlalchemy import select
 from app.database import SessionLocal, engine
 from app.models import Base, MenuItem, User, UserRole
 from app.security import hash_pin
+from app.services.sources import ensure_default_sources
 
 
 async def main() -> None:
@@ -27,6 +28,8 @@ async def main() -> None:
         raise SystemExit("Set SEED_OWNER_PIN and SEED_STAFF_PIN to 4-digit values.")
 
     async with SessionLocal() as db:
+        await ensure_default_sources(db)
+        await db.commit()
         if (await db.execute(select(User).limit(1))).scalar_one_or_none() is None:
             owner = User(id=uuid.uuid4(), username="owner", full_name="Shop Owner", role=UserRole.OWNER, pin_hash=hash_pin(owner_pin))
             staff = User(id=uuid.uuid4(), username="staff1", full_name="Staff One", role=UserRole.STAFF, pin_hash=hash_pin(staff_pin))

@@ -14,3 +14,4 @@ description: Builds and verifies features for freaks-and-fab while enforcing ser
 8. With `PAYMENT_GATEWAY_ENABLED=false`, bank transfers are settled only by owner-PIN confirmation; never auto-complete them.
 9. Orders carry an `order_source`; delivery-app orders are `PLATFORM` payments with the app's order number. Card and transfer orders wait for owner confirmation when the gateway is off.
 10. Session tokens live only in the HttpOnly cookie; never store a token or PIN in localStorage/IndexedDB.
+11. Keep the offline contract in `web/`: save to IndexedDB before confirming, send only under the cashier who made the sale, never reserve packs at scan time, block shift close while sales are unsent.
