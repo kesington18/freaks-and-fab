@@ -18,6 +18,7 @@ class Settings(BaseSettings):
     allowed_hosts: str = ""  # comma-separated Host allow-list for production; empty = any
     max_request_body_bytes: int = 1_048_576
     session_ttl_hours: int = 12
+    web_dist_dir: str = "web/dist"  # built PWA; when present the API serves it (one site, one deploy)
 
     # --- Sessions / alerts ----------------------------------------------------
     single_session_per_user: bool = True  # a new cashier login ends that cashier's other sessions

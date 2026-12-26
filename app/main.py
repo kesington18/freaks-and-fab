@@ -5,10 +5,13 @@ import logging
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager, suppress
 
-from fastapi import FastAPI, Request, Response
+from pathlib import Path
+
+from fastapi import FastAPI, HTTPException, Request, Response
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.middleware.trustedhost import TrustedHostMiddleware
-from fastapi.responses import JSONResponse
+from fastapi.responses import FileResponse, JSONResponse
+from fastapi.staticfiles import StaticFiles
 
 from app.config import get_settings
 from app.database import SessionLocal, engine
@@ -78,7 +81,10 @@ async def security_headers(request: Request, call_next):  # type: ignore[no-unty
     response.headers["X-Content-Type-Options"] = "nosniff"
     response.headers["X-Frame-Options"] = "DENY"
     response.headers["Referrer-Policy"] = "no-referrer"
-    response.headers["Cache-Control"] = "no-store"
+    if request.url.path.startswith("/assets/"):
+        response.headers.setdefault("Cache-Control", "public, max-age=31536000, immutable")  # hashed file names
+    else:
+        response.headers.setdefault("Cache-Control", "no-store")
     if PRODUCTION:
         response.headers["Strict-Transport-Security"] = "max-age=31536000; includeSubDomains"
     return response
@@ -108,3 +114,19 @@ app.include_router(webhooks.router, prefix=API_PREFIX)
 @app.get("/healthz", include_in_schema=False)
 async def healthz() -> dict[str, str]:
     return {"status": "ok"}
+
+
+# --- the installable web app (web/dist), served from the same site as the API ---------------------
+WEB_DIST = Path(settings.web_dist_dir).resolve()
+if (WEB_DIST / "index.html").is_file():
+    if (WEB_DIST / "assets").is_dir():
+        app.mount("/assets", StaticFiles(directory=WEB_DIST / "assets"), name="assets")
+
+    @app.get("/{path:path}", include_in_schema=False)
+    async def web_app(path: str) -> FileResponse:
+        if path == "api" or path.startswith("api/"):
+            raise HTTPException(404, detail="Not found")  # a wrong API URL must not return the web page
+        candidate = (WEB_DIST / path).resolve()
+        if path and candidate.is_file() and WEB_DIST in candidate.parents:
+            return FileResponse(candidate, headers={"Cache-Control": "no-cache"})  # sw.js, manifest, icons
+        return FileResponse(WEB_DIST / "index.html", headers={"Cache-Control": "no-cache"})  # client-side routes

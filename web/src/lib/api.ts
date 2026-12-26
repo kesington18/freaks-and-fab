@@ -13,7 +13,8 @@ import type {
   SyncResult,
 } from '../types'
 
-export const API_BASE: string = import.meta.env.VITE_API_URL ?? 'http://localhost:8000/api/v1'
+// Same-origin by default: in production the API serves the app; in development Vite proxies /api to the API.
+export const API_BASE: string = import.meta.env.VITE_API_URL ?? '/api/v1'
 
 /** The server answered with an error status. */
 export class ApiError extends Error {

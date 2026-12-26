@@ -8,11 +8,9 @@ One app, two roles: the login decides whether you see the **cashier till** or th
 ```bat
 cd web
 npm install
-copy .env.example .env      (API address, default http://localhost:8000/api/v1)
-npm run dev                 (http://localhost:5173)
+npm run dev                 (http://localhost:5173; /api is proxied to http://localhost:8000)
 ```
-Start the API first (`uvicorn app.main:app --reload` in the repo root). `http://localhost:5173` is already in the API's
-`CORS_ALLOWED_ORIGINS`. The browser camera works on `localhost`; on a real tablet it needs **https**.
+Start the API first (`uvicorn app.main:app --reload` in the repo root). The browser camera works on `localhost`; on a real tablet it needs **https**.
 
 ## Check it
 
@@ -32,7 +30,9 @@ Live check against a running API on a throw-away database:
 - Shift close is blocked while sales are still waiting to be sent.
 - Sign-in, opening a shift, adding a delivery app and all owner screens need the internet.
 
-## Going live
-- Serve the app and the API under the **same site over https** (e.g. `app.yourshop.ng` and `api.yourshop.ng`). The session cookie is `HttpOnly` + `SameSite=Strict`.
-- Set `ENVIRONMENT=production`, `CORS_ALLOWED_ORIGINS=https://app.yourshop.ng`, and run **one** uvicorn worker (the owner's live feed is in-process).
+## Going live (one site, one deploy)
+- `npm run build`, then the API serves `web/dist` itself (`WEB_DIST_DIR`, default `web/dist`), so the app and the API share one address and the session cookie (`HttpOnly`, `SameSite=Strict`) just works. Use https.
+- The root `Dockerfile` does the build and runs the API (not yet tried on a real host).
+- Set `ENVIRONMENT=production`, `CORS_ALLOWED_ORIGINS=https://your-address`, and run **one** uvicorn worker (the owner's live feed is in-process).
+- Splitting the app (e.g. Vercel) and the API onto different hosts only works if both sit under one domain you own (`app.x.ng` + `api.x.ng`); on `vercel.app` + another host the login cookie is blocked.
 - Install the app on the tablet ("Add to Home screen") and do not clear browser data.

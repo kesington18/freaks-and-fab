@@ -19,6 +19,16 @@ os.environ["MONIEPOINT_VIRTUAL_ACCOUNT_NUMBER"] = "5500000001"
 os.environ["BCRYPT_ROUNDS"] = "4"
 os.environ["PAYMENT_GATEWAY_ENABLED"] = "true"
 
+import pathlib, tempfile  # noqa: E402
+
+_dist = pathlib.Path(tempfile.mkdtemp()) / "dist"
+(_dist / "assets").mkdir(parents=True)
+(_dist / "index.html").write_text("<html>FAB-APP</html>")
+(_dist / "sw.js").write_text("// service worker")
+(_dist / "assets" / "app-abc123.js").write_text("console.log(1)")
+(_dist.parent / "secret.txt").write_text("TOP-SECRET")
+os.environ["WEB_DIST_DIR"] = str(_dist)
+
 import httpx  # noqa: E402
 from sqlalchemy import func, select, text  # noqa: E402
 from sqlalchemy.exc import DBAPIError  # noqa: E402
@@ -526,6 +536,22 @@ async def main() -> None:
         assert h["x-content-type-options"] == "nosniff" and h["cache-control"] == "no-store" and h["x-frame-options"] == "DENY"
         assert (await c.post("/auth/login", content=b"x" * 1_100_000, headers={"Content-Type": "application/json"})).status_code == 413
         print("ok  CORS allow-list, security headers, body-size cap")
+
+        # ------------------------------------------------------------------ the web app is served by the API
+        root = await c.get("http://t/")
+        assert root.status_code == 200 and "FAB-APP" in root.text and root.headers["cache-control"] == "no-cache"
+        assert "FAB-APP" in (await c.get("http://t/inbox")).text  # client-side route -> index.html
+        sw = await c.get("http://t/sw.js")
+        assert "service worker" in sw.text and sw.headers["cache-control"] == "no-cache"
+        asset = await c.get("http://t/assets/app-abc123.js")
+        assert asset.status_code == 200 and "immutable" in asset.headers["cache-control"]
+        miss = await c.get("/auth/nope")
+        assert miss.status_code == 404 and "FAB-APP" not in miss.text  # a wrong API URL is not the web page
+        for sneaky in ("http://t/..%2fsecret.txt", "http://t/%2e%2e/secret.txt", "http://t/assets/..%2f..%2fsecret.txt"):
+            r = await c.get(sneaky)
+            assert "TOP-SECRET" not in r.text, sneaky
+        assert (await c.get("http://t/healthz")).json() == {"status": "ok"}
+        print("ok  the API serves the built web app (SPA routes, cache rules, no path escape, API 404s stay API)")
 
         # ------------------------------------------------------------------ gateway switch off
         os.environ["PAYMENT_GATEWAY_ENABLED"] = "false"; get_settings.cache_clear()

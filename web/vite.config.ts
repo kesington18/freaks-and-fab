@@ -26,5 +26,6 @@ export default defineConfig({
       workbox: { navigateFallback: '/index.html', globPatterns: ['**/*.{js,css,html,svg,png,ico,webmanifest}'] },
     }),
   ],
+  server: { proxy: { '/api': { target: process.env.DEV_API_TARGET ?? 'http://localhost:8000', changeOrigin: false } } },
   test: { environment: 'jsdom', setupFiles: ['./src/test-setup.ts'] },
 })
