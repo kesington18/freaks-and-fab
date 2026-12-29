@@ -1,9 +1,12 @@
 /// <reference types="vitest" />
 import react from '@vitejs/plugin-react'
-import { defineConfig } from 'vite'
+import { defineConfig, loadEnv } from 'vite'
 import { VitePWA } from 'vite-plugin-pwa'
 
-export default defineConfig({
+export default defineConfig(({ mode }) => {
+  const env = loadEnv(mode, '.', '')
+
+  return {
   plugins: [
     react(),
     VitePWA({
@@ -26,6 +29,7 @@ export default defineConfig({
       workbox: { navigateFallback: '/index.html', globPatterns: ['**/*.{js,css,html,svg,png,ico,webmanifest}'] },
     }),
   ],
-  server: { proxy: { '/api': { target: process.env.DEV_API_TARGET ?? 'http://localhost:8000', changeOrigin: false } } },
+  server: { proxy: { '/api': { target: env.DEV_API_TARGET ?? 'http://localhost:8000', changeOrigin: false } } },
   test: { environment: 'jsdom', setupFiles: ['./src/test-setup.ts'] },
+  }
 })
