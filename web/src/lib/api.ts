@@ -108,7 +108,8 @@ export const api = {
 
   // ---- staff till
   currentShift: () => json<ShiftCurrent>('GET', '/shifts/current'),
-  openShift: (openingCashKobo: number) => json<{ shift_id: string; opened_at: string }>('POST', '/shifts/open', { opening_cash_kobo: openingCashKobo }),
+  openShift: () => json<{ shift_id: string; opened_at: string; opening_cash_kobo: number }>('POST', '/shifts/open', {}),
+  openingFloat: () => json<{ opening_float_kobo: number }>('GET', '/shifts/opening-float'),
   blindClose: (physicalCashKobo: number, physicalPackCount: number, notes?: string) =>
     json<BlindCloseResult>('POST', '/shifts/blind-close', { physical_cash_kobo: physicalCashKobo, physical_pack_count: physicalPackCount, notes: notes || null }),
   catalog: () => json<{ generated_at: string; truncated: boolean; packs: CatalogPack[] }>('GET', '/pos/packs/catalog'),
@@ -137,6 +138,8 @@ export const api = {
     const res = await send('POST', '/pos/qr-batches', { menu_item_id: menuItemId, quantity }, { timeoutMs: 60000 })
     return res.blob()
   },
+  getSettings: () => json<{ opening_float_kobo: number }>('GET', '/owner/settings'),
+  setOpeningFloat: (kobo: number, ownerPin: string) => json<{ opening_float_kobo: number }>('POST', '/owner/settings', { opening_float_kobo: kobo, owner_pin: ownerPin }),
   menuItemsAll: () => json<MenuItem[]>('GET', '/owner/menu-items'),
   createMenuItem: (code: string, name: string, priceKobo: number) => json<MenuItem>('POST', '/owner/menu-items', { code, name, price_kobo: priceKobo }),
   updateMenuItem: (id: string, patch: { name?: string; price_kobo?: number; is_active?: boolean }) => json<MenuItem>('POST', `/owner/menu-items/${id}`, patch),

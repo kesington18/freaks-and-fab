@@ -116,6 +116,7 @@ class AuditAction(enum.StrEnum):
     STAFF_CREATED = "STAFF_CREATED"
     STAFF_UPDATED = "STAFF_UPDATED"
     MENU_ITEM_CHANGED = "MENU_ITEM_CHANGED"
+    SETTINGS_CHANGED = "SETTINGS_CHANGED"
 
 
 def _enum(enum_cls: type[enum.Enum], name: str) -> SAEnum:
@@ -229,6 +230,23 @@ class ShiftSession(IdMixin, TimestampMixin, Base):
     has_pack_variance: Mapped[bool] = mapped_column(Boolean, default=False, server_default=false())
     has_unverified_transfers: Mapped[bool] = mapped_column(Boolean, default=False, server_default=false())
     notes: Mapped[str | None] = mapped_column(Text)
+
+
+# --------------------------------------------------------------------------- shop settings
+class ShopSettings(Base):
+    """One row (id = 1). `opening_float_kobo` is the cash every shift starts with; only the owner can change it."""
+
+    __tablename__ = "shop_settings"
+    __table_args__ = (
+        CheckConstraint("id = 1", name="single_row"),
+        CheckConstraint("opening_float_kobo >= 0", name="float_non_negative"),
+    )
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True, default=1)
+    opening_float_kobo: Mapped[int] = mapped_column(BigInteger, default=0, server_default="0")
+    updated_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), default=utcnow, server_default=func.now(), onupdate=utcnow
+    )
 
 
 # --------------------------------------------------------------------------- order sources

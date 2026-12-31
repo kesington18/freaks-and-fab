@@ -2,15 +2,15 @@ import { useCallback, useEffect, useState } from 'react'
 import { Link } from 'react-router-dom'
 import { ApiError, NetworkError, api } from '../../lib/api'
 import { getMeta, setMeta } from '../../lib/db'
-import { formatNaira, nairaToKobo } from '../../lib/money'
+import { formatNaira } from '../../lib/money'
 import { refreshCatalog, refreshSources } from '../../lib/sync'
-import { Field, Notice } from '../../components/ui'
+import { Notice } from '../../components/ui'
 import type { ShiftCurrent } from '../../types'
 
 export function StaffHome() {
   const [shift, setShift] = useState<ShiftCurrent | null | undefined>(undefined) // undefined = loading
   const [offlineNote, setOfflineNote] = useState(false)
-  const [cash, setCash] = useState('')
+  const [startFloat, setStartFloat] = useState<number | null>(null)
   const [busy, setBusy] = useState(false)
   const [error, setError] = useState<string | null>(null)
 
@@ -23,6 +23,7 @@ export function StaffHome() {
       if (e instanceof ApiError && e.status === 404) {
         await setMeta('shift', null)
         setShift(null)
+        api.openingFloat().then((r) => setStartFloat(r.opening_float_kobo)).catch(() => undefined)
       } else if (e instanceof NetworkError) {
         setOfflineNote(true)
         setShift((await getMeta<ShiftCurrent | null>('shift')) ?? null)
@@ -34,12 +35,10 @@ export function StaffHome() {
   useEffect(() => void load(), [load])
 
   async function open() {
-    const kobo = nairaToKobo(cash || '0')
-    if (kobo === null) return setError('Type the opening cash as a number, e.g. 5000')
     setBusy(true)
     setError(null)
     try {
-      await api.openShift(kobo)
+      await api.openShift()
       await load()
       refreshCatalog().catch(() => undefined)
       refreshSources().catch(() => undefined)
@@ -68,10 +67,11 @@ export function StaffHome() {
       ) : (
         <div className="card space-y-3">
           <h2 className="text-lg font-semibold">Open your shift</h2>
-          <p className="text-sm text-slate-600">Count the cash in the till and type it below.</p>
-          <Field label="Opening cash (₦)">
-            <input className="input" inputMode="decimal" placeholder="0" value={cash} onChange={(e) => setCash(e.target.value)} />
-          </Field>
+          <p className="text-sm text-slate-600">The till should start with the owner's float. Count it before you begin; if it is not right, tell the owner.</p>
+          <div className="rounded-lg bg-slate-100 px-3 py-3 text-center">
+            <div className="text-xs text-slate-500">Opening cash (set by the owner)</div>
+            <div className="text-2xl font-bold">{startFloat === null ? '…' : formatNaira(startFloat)}</div>
+          </div>
           <button className="btn-primary w-full" onClick={() => void open()} disabled={busy || offlineNote}>
             {busy ? 'Opening…' : 'Open shift'}
           </button>

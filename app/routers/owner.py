@@ -44,12 +44,14 @@ from app.schemas import (
     MenuItemCreateIn,
     MenuItemOut,
     MenuItemUpdateIn,
+    OpeningFloatOut,
     OrderSourceActiveIn,
     OrderSourceOut,
     StaffActiveIn,
     StaffCreateIn,
     StaffOut,
     StaffResetPinIn,
+    ShopSettingsIn,
     OverrideResult,
     PendingPaymentOut,
     PendingPaymentsOut,
@@ -66,6 +68,7 @@ from app.services.notifier import notify_owner
 from app.services.orders import adjust_shift_unverified_total, complete_order
 from app.services.overrides import verify_owner_override
 from app.services.qr_generator import format_naira
+from app.services.settings_store import get_opening_float, set_opening_float
 from app.security import hash_pin
 
 router = APIRouter(prefix="/owner", tags=["owner"])
@@ -594,3 +597,24 @@ async def set_staff_active(staff_id: uuid.UUID, body: StaffActiveIn, db: DbSessi
     )
     await db.commit()
     return _staff_out(user, now)
+
+
+# --------------------------------------------------------------------------- shop settings (owner PIN)
+@router.get("/settings", response_model=OpeningFloatOut)
+async def read_settings(db: DbSession, owner: OwnerUser) -> OpeningFloatOut:
+    return OpeningFloatOut(opening_float_kobo=await get_opening_float(db))
+
+
+@router.post("/settings", response_model=OpeningFloatOut)
+async def change_settings(body: ShopSettingsIn, db: DbSession, owner: OwnerUser) -> OpeningFloatOut:
+    """Set the till float every new shift starts with. Needs the owner's PIN and is audited."""
+    approver = await verify_owner_override(db, owner, body.owner_pin)
+    before = await get_opening_float(db)
+    await set_opening_float(db, body.opening_float_kobo)
+    await write_audit(
+        db, action=AuditAction.SETTINGS_CHANGED, severity=AuditSeverity.WARNING, actor_user_id=owner.id,
+        approved_by_owner_id=approver.id, entity_type="ShopSettings", entity_id="1",
+        details={"opening_float_kobo": {"before": before, "after": body.opening_float_kobo}},
+    )
+    await db.commit()
+    return OpeningFloatOut(opening_float_kobo=body.opening_float_kobo)

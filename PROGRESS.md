@@ -4,6 +4,7 @@
 - [x] **Slice 1.5:** Security hardening (token sessions, DB lockouts, CORS, headers), owner-PIN approvals (spoil / void / manual transfer confirmation), offline pack catalogue, payment-gateway switch
 - [x] **Slice 1.6:** MVP backend: order sources (walk-in / delivery apps), customer name + phone, card and transfer owner-confirmation queue, return-to-shelf voids, HttpOnly-cookie sessions, one login per cashier, live owner feed, Telegram alerts
 - [x] **Slice 1.7:** Delivery apps managed in the shop (`order_sources` table), owner admin for menu items and staff, `GET /shifts/current`
+- [x] **Slice 1.8:** Opening cash is now the owner's till float (set in Setup with the owner PIN, audited); the cashier no longer types it
 - [x] **Slice 2 (first cut):** React + TypeScript + Dexie.js offline PWA: cashier till (shift, scan, cart, card/transfer/app payments, offline queue, blind close) and owner screens (today + live feed, inbox, orders, labels, setup). **Not yet tried on a real tablet/camera.**
 - [ ] **Slice 3:** Owner Real-Time Dashboard (Live Transfers, Blind Shift Variance Reports, Inventory & Customer CRM)
 
@@ -51,3 +52,7 @@
 ## Slice 2 notes (web/)
 - See `web/README.md`. Verified: 14 unit tests (offline queue, money, API client), `tsc` + production build with service worker, and 7 live checks (`web/e2e`) of the app's own API/queue code against the real backend and PostgreSQL.
 - Known limits: nobody has tried the camera scanner, install-to-home-screen or the live feed (SSE) in a real browser yet; no screen to reprint an old batch (the API supports it); no ingredient inventory; no refunds/discounts; login and shift opening need the internet.
+
+## Slice 1.8 notes
+- **Existing database?** Run `python -m scripts.migrate_slice_1_8` once (after `migrate_slice_1_7`). It creates `shop_settings` and enables RLS on it.
+- `POST /shifts/open` ignores any amount sent by the client. Owner sets the float with `POST /owner/settings` (owner PIN); the till reads it from `GET /shifts/opening-float`. The default float is 0 until the owner sets it.

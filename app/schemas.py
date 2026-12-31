@@ -116,12 +116,24 @@ class OrderSyncBatchOut(BaseModel):
 
 # ------------------------------------------------------------------ shifts
 class ShiftOpenIn(BaseModel):
-    opening_cash_kobo: int = Field(ge=0)
+    """Opening cash is NOT taken from the client any more: it is the owner's till float. Extra fields are ignored."""
+
+    model_config = ConfigDict(extra="ignore")
 
 
 class ShiftOpenOut(BaseModel):
     shift_id: uuid.UUID
     opened_at: datetime
+    opening_cash_kobo: int
+
+
+class OpeningFloatOut(BaseModel):
+    opening_float_kobo: int
+
+
+class ShopSettingsIn(BaseModel):
+    opening_float_kobo: int = Field(ge=0, le=100_000_000)  # up to 1,000,000 naira
+    owner_pin: str = Field(pattern=r"^\d{4}$")
 
 
 class BlindCloseIn(BaseModel):

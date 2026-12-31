@@ -10,6 +10,8 @@ export function Setup() {
   const [menu, setMenu] = useState<MenuItem[]>([])
   const [sources, setSources] = useState<OrderSource[]>([])
   const [staff, setStaff] = useState<StaffMember[]>([])
+  const [floatKobo, setFloatKobo] = useState<number | null>(null)
+  const [floatInput, setFloatInput] = useState('')
   const [error, setError] = useState<string | null>(null)
   const [pinAction, setPinAction] = useState<PinAction>(null)
 
@@ -21,8 +23,8 @@ export function Setup() {
   const [pin, setPin] = useState('')
 
   const load = useCallback(() => {
-    Promise.all([api.menuItemsAll(), api.sourcesAll(), api.staffList()])
-      .then(([m, s, st]) => { setMenu(m); setSources(s); setStaff(st); setError(null) })
+    Promise.all([api.menuItemsAll(), api.sourcesAll(), api.staffList(), api.getSettings()])
+      .then(([m, s, st, cfg]) => { setMenu(m); setSources(s); setStaff(st); setFloatKobo(cfg.opening_float_kobo); setError(null) })
       .catch((e: Error) => setError(e.message))
   }, [])
   useEffect(load, [load])
@@ -45,6 +47,19 @@ export function Setup() {
   return (
     <div className="space-y-6">
       {error && <Notice kind="error">{error}</Notice>}
+
+      <section className="space-y-3">
+        <h2 className="text-lg font-semibold">Till float</h2>
+        <div className="card space-y-3 text-sm">
+          <p className="text-slate-600">Every shift starts with this much cash. Cashiers cannot change it.</p>
+          <div className="text-xl font-bold">{floatKobo === null ? '…' : formatNaira(floatKobo)}</div>
+          <Field label="New float (₦)"><input className="input" inputMode="decimal" value={floatInput} onChange={(e) => setFloatInput(e.target.value)} /></Field>
+          <button className="btn-secondary w-full" disabled={nairaToKobo(floatInput) === null} onClick={() => {
+            const kobo = nairaToKobo(floatInput)
+            if (kobo !== null) setPinAction({ title: `Set the till float to ${formatNaira(kobo)}`, run: async (op) => { await api.setOpeningFloat(kobo, op); setFloatInput('') } })
+          }}>Change float</button>
+        </div>
+      </section>
 
       <section className="space-y-3">
         <h2 className="text-lg font-semibold">Menu</h2>

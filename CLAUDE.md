@@ -52,6 +52,9 @@ You are the Lead Full-Stack Engineer building `freaks-and-fab`, a single-store *
 13. **Owner admin (owner session; PIN where noted):** `GET/POST /owner/menu-items` (new prices apply only to packs printed afterwards), `GET/POST /owner/staff` (create cashier, reset PIN, deactivate; all need the owner's PIN, weak PINs such as 1111/1234 are refused, owners are never managed through the API), `GET /owner/order-sources`. `GET /shifts/current` tells the till whether a shift is open and never returns expected totals (blind close stays blind).
 14. **PWA offline contract (`web/`):** a sale is written to IndexedDB (`queue`) BEFORE the UI confirms it; each queued sale carries the cashier's id and is sent only under that cashier's session; scanning resolves from the cached pack list and does NOT reserve packs on the server (the sync endpoint locks and reserves atomically, first sync wins, a later conflicting sale is rejected and audited); shift close is blocked while sales are unsent; rejected sales stay visible until dismissed; the tablet never stores a PIN or token (HttpOnly cookie only).
 
+### Rule added in Slice 1.8 (till float)
+15. **Opening cash is the owner's float:** `POST /shifts/open` takes no amount; the shift starts with `shop_settings.opening_float_kobo`, which only the owner changes (`POST /owner/settings`, owner PIN, audited as `SETTINGS_CHANGED`). The till shows the float (`GET /shifts/opening-float`) and the cashier cannot edit it. A wrong float shows up as a cash variance at blind close.
+
 ## Output Discipline
 - Write complete, strictly typed, production-ready files without placeholders (`# TODO` is forbidden).
 - Always read `CLAUDE.md`, `SKILL.md`, and `PROGRESS.md` before starting work, and update `PROGRESS.md` after finishing any task.

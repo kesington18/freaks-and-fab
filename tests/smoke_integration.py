@@ -159,9 +159,18 @@ async def main() -> None:
         assert (await c.get(f"/pos/qr-batches/{r.headers['X-QR-Batch-Id']}/pdf", headers=H_OWNER)).status_code == 200
         print("ok  batch generation, PDF, reprint, owner-only")
 
-        assert (await c.post("/shifts/open", json={"opening_cash_kobo": 500000}, headers=H_ADA)).status_code == 201
-        assert (await c.post("/shifts/open", json={"opening_cash_kobo": 1}, headers=H_ADA)).status_code == 409
-        assert (await c.post("/shifts/open", json={"opening_cash_kobo": 0}, headers=H_BOLA)).status_code == 201
+        # the opening cash is the owner's till float; a cashier cannot type their own
+        assert (await c.get("/owner/settings", headers=H_ADA)).status_code == 403
+        assert (await c.post("/owner/settings", json={"opening_float_kobo": 500000, "owner_pin": "9999"}, headers=H_ADA)).status_code == 403
+        assert (await c.post("/owner/settings", json={"opening_float_kobo": 500000, "owner_pin": "9999"}, headers=H_OWNER)).json() == {"opening_float_kobo": 500000}
+        assert (await c.get("/shifts/opening-float", headers=H_ADA)).json() == {"opening_float_kobo": 500000}
+        async with SessionLocal() as db:
+            fl = (await db.execute(select(m.AuditLog).where(m.AuditLog.action == m.AuditAction.SETTINGS_CHANGED))).scalar_one()
+            assert fl.approved_by_owner_id == owner_id and fl.details["opening_float_kobo"] == {"before": 0, "after": 500000}
+        r = await c.post("/shifts/open", json={"opening_cash_kobo": 1}, headers=H_ADA)  # a client-supplied amount is ignored
+        assert r.status_code == 201 and r.json()["opening_cash_kobo"] == 500000, r.text
+        assert (await c.post("/shifts/open", json={}, headers=H_ADA)).status_code == 409
+        assert (await c.post("/shifts/open", headers=H_BOLA)).status_code == 201  # no body needed
         async with SessionLocal() as db:  # shifts "opened" 2h ago so back-dated offline orders belong to them
             await db.execute(text("UPDATE shift_sessions SET opened_at = now() - interval '2 hours'"))
             await db.commit()

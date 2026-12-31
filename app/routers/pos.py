@@ -35,6 +35,7 @@ from app.schemas import (
     CatalogOut,
     CatalogPack,
     MenuItemOut,
+    OpeningFloatOut,
     OrderSourceCreateIn,
     OrderSourceOut,
     ShiftCurrentOut,
@@ -55,6 +56,7 @@ from app.services.events import publish
 from app.services.moniepoint_reconciler import reconcile_offline_order
 from app.services.notifier import notify_owner
 from app.services.orders import complete_order, upsert_customer
+from app.services.settings_store import get_opening_float
 from app.services.qr_generator import LabelSpec, QRGenerationError, generate_qr_batch, render_labels_pdf
 from app.services.sources import slugify_code
 
@@ -79,9 +81,10 @@ async def _get_open_shift(db: DbSession, staff_id: uuid.UUID) -> ShiftSession | 
 
 # =========================================================================== shifts
 @shifts_router.post("/open", response_model=ShiftOpenOut, status_code=status.HTTP_201_CREATED)
-async def open_shift(body: ShiftOpenIn, db: DbSession, user: CurrentUser) -> ShiftOpenOut:
+async def open_shift(db: DbSession, user: CurrentUser, body: ShiftOpenIn | None = None) -> ShiftOpenOut:
+    """Opens the caller's shift with the owner's till float. The cashier cannot choose the opening cash."""
     shift = ShiftSession(
-        id=uuid.uuid4(), staff_id=user.id, opening_cash_kobo=body.opening_cash_kobo, opened_at=utcnow()
+        id=uuid.uuid4(), staff_id=user.id, opening_cash_kobo=await get_opening_float(db), opened_at=utcnow()
     )
     db.add(shift)
     try:
@@ -89,7 +92,13 @@ async def open_shift(body: ShiftOpenIn, db: DbSession, user: CurrentUser) -> Shi
     except IntegrityError:
         await db.rollback()
         raise _conflict("SHIFT_ALREADY_OPEN", "You already have an open shift") from None
-    return ShiftOpenOut(shift_id=shift.id, opened_at=shift.opened_at)
+    return ShiftOpenOut(shift_id=shift.id, opened_at=shift.opened_at, opening_cash_kobo=shift.opening_cash_kobo)
+
+
+@shifts_router.get("/opening-float", response_model=OpeningFloatOut)
+async def opening_float(db: DbSession, user: CurrentUser) -> OpeningFloatOut:
+    """What the till should contain when a shift starts (set by the owner)."""
+    return OpeningFloatOut(opening_float_kobo=await get_opening_float(db))
 
 
 @shifts_router.get("/current", response_model=ShiftCurrentOut)

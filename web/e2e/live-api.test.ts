@@ -51,6 +51,7 @@ describe.skipIf(!process.env.LIVE_API)('front end against the live API', () => {
 
   it('owner creates labels and sees the menu', async () => {
     await api.login('owner', OWNER_PIN)
+    expect((await api.setOpeningFloat(500000, OWNER_PIN)).opening_float_kobo).toBe(500000)
     const items = await api.menuItemsAll()
     expect(items.length).toBeGreaterThan(0)
     const pdf = await api.createBatch(items[0].id, 8)
@@ -61,7 +62,8 @@ describe.skipIf(!process.env.LIVE_API)('front end against the live API', () => {
     const me = await api.login('staff1', STAFF_PIN)
     staffId = me.user_id
     expect(await api.currentShift().catch((e: ApiError) => e.status)).toBe(404)
-    await api.openShift(500000)
+    expect((await api.openingFloat()).opening_float_kobo).toBe(500000)
+    await api.openShift()
     expect((await api.currentShift()).opening_cash_kobo).toBe(500000)
     expect(await refreshCatalog()).toBe(8)
     const sources = await refreshSources()

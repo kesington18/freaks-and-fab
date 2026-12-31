@@ -156,6 +156,7 @@ def test_schema_compiles_for_postgres() -> None:
     assert names == {
         "users", "shift_sessions", "menu_items", "inventory_items", "qr_batches", "qr_packs", "customers",
         "orders", "order_items", "payment_transactions", "expenses", "audit_logs", "auth_sessions", "order_sources",
+        "shop_settings",
     }
 
 
