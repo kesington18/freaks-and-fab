@@ -55,6 +55,9 @@ You are the Lead Full-Stack Engineer building `freaks-and-fab`, a single-store *
 ### Rule added in Slice 1.8 (till float)
 15. **Opening cash is the owner's float:** `POST /shifts/open` takes no amount; the shift starts with `shop_settings.opening_float_kobo`, which only the owner changes (`POST /owner/settings`, owner PIN, audited as `SETTINGS_CHANGED`). The till shows the float (`GET /shifts/opening-float`) and the cashier cannot edit it. A wrong float shows up as a cash variance at blind close.
 
+### Rule added in Slice 1.9 (owner Telegram bot)
+16. **Owner Telegram bot:** the API process long-polls Telegram (`app/services/telegram_bot.py`, ONE instance per bot token) and answers ONLY the owner's private chat (`TELEGRAM_OWNER_CHAT_ID`). Commands: `/today`, `/pending`, `/recent`, `/help`, `/cancel`. Owner username/PIN change: `POST /owner/credential-reset` (owner session + owner PIN + bot configured) returns a 6-digit single-use code (10 minutes, 5 tries); the owner sends it to the bot, which asks for the new value twice, deletes the PIN messages, refuses weak PINs, saves, audits (`OWNER_CREDENTIALS_CHANGED`) and ends the owner's sessions after a PIN change. State is in memory (one reset at a time). Cashiers have no such flow: the owner resets them in Setup. The app always opens on the dashboard.
+
 ## Output Discipline
 - Write complete, strictly typed, production-ready files without placeholders (`# TODO` is forbidden).
 - Always read `CLAUDE.md`, `SKILL.md`, and `PROGRESS.md` before starting work, and update `PROGRESS.md` after finishing any task.

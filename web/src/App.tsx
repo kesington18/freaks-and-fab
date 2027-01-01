@@ -1,4 +1,5 @@
-import { Navigate, Route, Routes } from 'react-router-dom'
+import { useEffect, useRef } from 'react'
+import { Navigate, Route, Routes, useLocation, useNavigate } from 'react-router-dom'
 import { Layout } from './components/Layout'
 import { useSession } from './lib/session'
 import { Login } from './pages/Login'
@@ -14,6 +15,15 @@ import { Sell } from './pages/staff/Sell'
 
 export function App() {
   const { user, loading } = useSession()
+  const navigate = useNavigate()
+  const { pathname } = useLocation()
+  const landed = useRef(false)
+  useEffect(() => {
+    // Opening the app always starts on the dashboard (Today for the owner, Shift for the cashier).
+    if (loading || landed.current) return
+    landed.current = true
+    if (pathname !== '/') navigate('/', { replace: true })
+  }, [loading, pathname, navigate])
   if (loading) return <p className="p-6 text-slate-500">Loading…</p>
   if (!user) return <Login />
   return (

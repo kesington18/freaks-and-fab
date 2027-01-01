@@ -5,6 +5,7 @@
 - [x] **Slice 1.6:** MVP backend: order sources (walk-in / delivery apps), customer name + phone, card and transfer owner-confirmation queue, return-to-shelf voids, HttpOnly-cookie sessions, one login per cashier, live owner feed, Telegram alerts
 - [x] **Slice 1.7:** Delivery apps managed in the shop (`order_sources` table), owner admin for menu items and staff, `GET /shifts/current`
 - [x] **Slice 1.8:** Opening cash is now the owner's till float (set in Setup with the owner PIN, audited); the cashier no longer types it
+- [x] **Slice 1.9:** Owner Telegram bot (today / pending / recent commands; username and PIN change with a code made in the app); the app always opens on the dashboard
 - [x] **Slice 2 (first cut):** React + TypeScript + Dexie.js offline PWA: cashier till (shift, scan, cart, card/transfer/app payments, offline queue, blind close) and owner screens (today + live feed, inbox, orders, labels, setup). **Not yet tried on a real tablet/camera.**
 - [ ] **Slice 3:** Owner Real-Time Dashboard (Live Transfers, Blind Shift Variance Reports, Inventory & Customer CRM)
 
@@ -56,3 +57,9 @@
 ## Slice 1.8 notes
 - **Existing database?** Run `python -m scripts.migrate_slice_1_8` once (after `migrate_slice_1_7`). It creates `shop_settings` and enables RLS on it.
 - `POST /shifts/open` ignores any amount sent by the client. Owner sets the float with `POST /owner/settings` (owner PIN); the till reads it from `GET /shifts/opening-float`. The default float is 0 until the owner sets it.
+
+## Slice 1.9 notes
+- No database migration. Needs `TELEGRAM_BOT_TOKEN` and `TELEGRAM_OWNER_CHAT_ID` in `.env` (`python -m scripts.telegram_chat_id` finds the chat id after you press Start in the bot).
+- Run only ONE copy of the API per bot token (a second one makes Telegram answer 409). Use a separate bot token for local testing.
+- Telegram is not end-to-end encrypted for bots: the bot deletes the PIN messages, but treat the owner's Telegram account as sensitive. Forgotten PIN with no app session: `python -m scripts.reset_pins`.
+- Still to do: sales history with CSV/PDF download (deferred).

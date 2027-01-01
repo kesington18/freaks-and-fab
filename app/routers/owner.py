@@ -41,6 +41,8 @@ from app.models import (
 )
 from app.schemas import (
     ConfirmTransferIn,
+    CredentialResetIn,
+    CredentialResetOut,
     MenuItemCreateIn,
     MenuItemOut,
     MenuItemUpdateIn,
@@ -70,6 +72,7 @@ from app.services.overrides import verify_owner_override
 from app.services.qr_generator import format_naira
 from app.services.settings_store import get_opening_float, set_opening_float
 from app.security import hash_pin
+from app.services import credential_reset
 
 router = APIRouter(prefix="/owner", tags=["owner"])
 
@@ -618,3 +621,22 @@ async def change_settings(body: ShopSettingsIn, db: DbSession, owner: OwnerUser)
     )
     await db.commit()
     return OpeningFloatOut(opening_float_kobo=body.opening_float_kobo)
+
+
+# --------------------------------------------------------------------------- change my username / PIN (code -> Telegram bot)
+@router.post("/credential-reset", response_model=CredentialResetOut)
+async def start_credential_reset(body: CredentialResetIn, db: DbSession, owner: OwnerUser) -> CredentialResetOut:
+    """Make a 6-digit code the owner then sends to the Telegram bot, which asks for the new username or PIN."""
+    settings = get_settings()
+    if not (settings.telegram_bot_token.get_secret_value() and settings.telegram_owner_chat_id.strip()):
+        raise _err(status.HTTP_409_CONFLICT, "TELEGRAM_NOT_SET_UP", "The Telegram bot is not set up yet")
+    approver = await verify_owner_override(db, owner, body.owner_pin)
+    now = utcnow()
+    code = credential_reset.start(owner.id, credential_reset.Change(body.change), now)
+    await write_audit(
+        db, action=AuditAction.CREDENTIAL_RESET_REQUESTED, severity=AuditSeverity.WARNING, actor_user_id=owner.id,
+        approved_by_owner_id=approver.id, entity_type="User", entity_id=owner.id, details={"change": body.change},
+    )
+    await db.commit()
+    notify_owner(f"🔐 A code to change the owner {body.change.lower()} was just requested in the app. If this was not you, send /cancel.")
+    return CredentialResetOut(code=code, expires_in_seconds=int(credential_reset.CODE_TTL.total_seconds()))

@@ -12,6 +12,7 @@ export function Setup() {
   const [staff, setStaff] = useState<StaffMember[]>([])
   const [floatKobo, setFloatKobo] = useState<number | null>(null)
   const [floatInput, setFloatInput] = useState('')
+  const [resetInfo, setResetInfo] = useState<{ code: string; minutes: number } | null>(null)
   const [error, setError] = useState<string | null>(null)
   const [pinAction, setPinAction] = useState<PinAction>(null)
 
@@ -122,6 +123,21 @@ export function Setup() {
             <button className="btn-primary w-full" disabled={username.length < 3 || fullName.trim().length < 2 || pin.length !== 4} onClick={() => setPinAction({ title: `Create cashier ${fullName}`, run: async (op) => { await api.createStaff(username, fullName.trim(), pin, op); setUsername(''); setFullName(''); setPin('') } })}>Add cashier</button>
           </div>
         </details>
+      </section>
+
+      <section className="space-y-3">
+        <h2 className="text-lg font-semibold">My login (owner)</h2>
+        <div className="card space-y-3 text-sm">
+          <p className="text-slate-600">To change your username or PIN, the app gives you a one-time code. Send that code to the shop's Telegram bot and answer its questions there.</p>
+          {resetInfo && <Notice kind="ok">Send this code to the Telegram bot: <b className="text-lg tracking-widest">{resetInfo.code}</b>. It works once, for {resetInfo.minutes} minutes.</Notice>}
+          <div className="flex gap-2">
+            {(['PIN', 'USERNAME'] as const).map((kind) => (
+              <button key={kind} className="btn-secondary flex-1" onClick={() => { setResetInfo(null); setPinAction({ title: kind === 'PIN' ? 'Change my PIN' : 'Change my username', run: async (op) => { const r = await api.startCredentialReset(kind, op); setResetInfo({ code: r.code, minutes: Math.round(r.expires_in_seconds / 60) }) } }) }}>
+                {kind === 'PIN' ? 'Change my PIN' : 'Change my username'}
+              </button>
+            ))}
+          </div>
+        </div>
       </section>
 
       {pinAction && <PinDialog title={pinAction.title} onClose={() => setPinAction(null)} onSubmit={async (op) => { await pinAction.run(op); load() }} />}

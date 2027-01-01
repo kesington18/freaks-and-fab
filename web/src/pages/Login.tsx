@@ -1,4 +1,5 @@
 import { useState } from 'react'
+import { useNavigate } from 'react-router-dom'
 import { ApiError } from '../lib/api'
 import { useOnline } from '../lib/hooks'
 import { useSession } from '../lib/session'
@@ -6,6 +7,7 @@ import { Field, Notice } from '../components/ui'
 
 export function Login() {
   const { login } = useSession()
+  const navigate = useNavigate()
   const online = useOnline()
   const [username, setUsername] = useState('')
   const [pin, setPin] = useState('')
@@ -18,6 +20,7 @@ export function Login() {
     setError(null)
     try {
       await login(username, pin)
+      navigate('/', { replace: true }) // always land on the dashboard, not on the page that was open before
     } catch (err) {
       setPin('')
       setError(err instanceof ApiError ? (err.status === 429 ? 'Too many wrong PINs. Wait a few minutes and try again.' : err.message) : 'Cannot reach the server. Check the internet and try again.')

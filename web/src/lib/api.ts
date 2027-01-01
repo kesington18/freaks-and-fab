@@ -140,6 +140,8 @@ export const api = {
   },
   getSettings: () => json<{ opening_float_kobo: number }>('GET', '/owner/settings'),
   setOpeningFloat: (kobo: number, ownerPin: string) => json<{ opening_float_kobo: number }>('POST', '/owner/settings', { opening_float_kobo: kobo, owner_pin: ownerPin }),
+  startCredentialReset: (change: 'PIN' | 'USERNAME', ownerPin: string) =>
+    json<{ code: string; expires_in_seconds: number }>('POST', '/owner/credential-reset', { change, owner_pin: ownerPin }),
   menuItemsAll: () => json<MenuItem[]>('GET', '/owner/menu-items'),
   createMenuItem: (code: string, name: string, priceKobo: number) => json<MenuItem>('POST', '/owner/menu-items', { code, name, price_kobo: priceKobo }),
   updateMenuItem: (id: string, patch: { name?: string; price_kobo?: number; is_active?: boolean }) => json<MenuItem>('POST', `/owner/menu-items/${id}`, patch),

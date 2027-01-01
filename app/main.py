@@ -17,6 +17,7 @@ from app.config import get_settings
 from app.database import SessionLocal, engine
 from app.routers import auth, owner, pos, webhooks
 from app.services.moniepoint_reconciler import close_moniepoint_client, reconcile_pending_orders
+from app.services.telegram_bot import bot_enabled, run_bot
 
 logger = logging.getLogger("app.reconcile_poller")
 settings = get_settings()
@@ -44,11 +45,18 @@ async def _poll_forever() -> None:
 @asynccontextmanager
 async def lifespan(_: FastAPI) -> AsyncIterator[None]:
     task: asyncio.Task[None] | None = None
+    bot_task: asyncio.Task[None] | None = None
     if get_settings().payment_gateway_enabled:
         task = asyncio.create_task(_poll_forever(), name="reconcile-poller")
+    if bot_enabled():  # the owner's Telegram bot (long polling); run ONE instance per bot token
+        bot_task = asyncio.create_task(run_bot(), name="telegram-bot")
     try:
         yield
     finally:
+        if bot_task is not None:
+            bot_task.cancel()
+            with suppress(asyncio.CancelledError):
+                await bot_task
         if task is not None:
             task.cancel()
             with suppress(asyncio.CancelledError):

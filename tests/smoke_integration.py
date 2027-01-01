@@ -467,6 +467,16 @@ async def main() -> None:
         assert (await c.post("/pos/order-sources", json={"name": "Food Co"}, headers=H_BOLA)).json()["detail"]["code"] == "SOURCE_DISABLED"
         assert (await c.post("/owner/order-sources/FOOD_CO/active", json={"active": True}, headers=H_OWNER)).status_code == 200
         os.environ.pop("TELEGRAM_BOT_TOKEN"); os.environ.pop("TELEGRAM_OWNER_CHAT_ID"); get_settings.cache_clear()
+        # owner username/PIN change: the app only makes the code; it needs the owner session, the owner PIN and a configured bot
+        body_reset = {"change": "PIN", "owner_pin": "9999"}
+        assert (await c.post("/owner/credential-reset", json=body_reset, headers=H_BOLA)).status_code == 403
+        r = await c.post("/owner/credential-reset", json=body_reset, headers=H_OWNER)
+        assert r.status_code == 409 and r.json()["detail"]["code"] == "TELEGRAM_NOT_SET_UP", r.text
+        os.environ["TELEGRAM_BOT_TOKEN"] = "123:abc"; os.environ["TELEGRAM_OWNER_CHAT_ID"] = "42"; get_settings.cache_clear()
+        r = await c.post("/owner/credential-reset", json=body_reset, headers=H_OWNER)
+        assert r.status_code == 200 and len(r.json()["code"]) == 6 and r.json()["expires_in_seconds"] == 600, r.text
+        os.environ.pop("TELEGRAM_BOT_TOKEN"); os.environ.pop("TELEGRAM_OWNER_CHAT_ID"); get_settings.cache_clear()
+        print("ok  credential reset code: owner session + PIN + bot configured")
         print("ok  Telegram alerts for waiting payments and voids; delivery apps added by staff, switched off by the owner")
 
         # cookie sessions: HttpOnly cookie for the PWA, CSRF header required, logout clears it

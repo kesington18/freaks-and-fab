@@ -355,3 +355,14 @@ class StaffResetPinIn(OwnerPinIn):
 
 class StaffActiveIn(OwnerPinIn):
     active: bool
+
+
+# ------------------------------------------------------------------ owner credential reset (via Telegram)
+class CredentialResetIn(BaseModel):
+    change: Literal["PIN", "USERNAME"]
+    owner_pin: str = Field(pattern=r"^\d{4}$")
+
+
+class CredentialResetOut(BaseModel):
+    code: str
+    expires_in_seconds: int
